@@ -3,7 +3,7 @@
 //   - status: 'ok' | 'cname-missing' | 'esa-missing' | 'cname-mismatch'
 //   - fixable: true 表示可以调用 /api/esa/enable-domain 自愈
 const { readConfig } = require('../lib/config');
-const { normalizeDomain } = require('../lib/normalize');
+const { normalizeDomain, nasDomainOf } = require('../lib/normalize');
 const { getEsaClient, esaListDomains } = require('../lib/esa');
 const { alidnsListRecords } = require('../lib/alidns');
 const { enableEsaDomain } = require('../lib/deploy');
@@ -114,7 +114,8 @@ function register(app) {
       const siteId = Number(config.esa?.siteId);
       if (!siteId) throw new Error('未选择 ESA 站点');
       const domain = `${app.prefix}.cdn.${rootDomain}`.toLowerCase();
-      const target = normalizeDomain(app.target);
+      // ESA 加速域名的 CNAME 值应是回源域名 {prefix}.nas.{root}（与 deploy 一致），不是内网 URL
+      const target = nasDomainOf(app, config);
       if (!domain || !target) throw new Error('缺少域名或回源目标');
       const result = await enableEsaDomain(config, domain, target, '');
       pushServerLog(

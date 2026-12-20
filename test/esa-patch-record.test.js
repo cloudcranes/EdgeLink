@@ -4,10 +4,12 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
-const src = readFileSync(join(__dirname, '..', 'routes', 'esa.js'), 'utf8');
-const appsJs = readFileSync(join(__dirname, '..', 'public', 'js', 'apps.js'), 'utf8');
-const existingJs = readFileSync(join(__dirname, '..', 'public', 'js', 'existing.js'), 'utf8');
-const apiJs = readFileSync(join(__dirname, '..', 'public', 'js', 'api.js'), 'utf8');
+// 统一 LF：Windows 下 core.autocrlf=true 检出为 CRLF，多行正则按 \n 匹配会误挂
+const read = (rel) => readFileSync(join(__dirname, '..', rel), 'utf8').replace(/\r\n/g, '\n');
+const src = read('routes/esa.js');
+const appsJs = read('public/js/apps.js');
+const existingJs = read('public/js/existing.js');
+const apiJs = read('public/js/api.js');
 
 test('PATCH /api/esa/record/:recordId 路由存在', () => {
   assert.match(src, /app\.patch\(\s*'\/api\/esa\/record\/:recordId'/);

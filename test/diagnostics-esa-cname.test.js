@@ -1,6 +1,8 @@
 // 锁定 diagnostics 路由的状态判定逻辑（与 routes/diagnostics.js 同步演进）
 const test = require('node:test');
 const assert = require('node:assert');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
 
 // 复刻 routes/diagnostics.js 的状态判定（保持一致；如路由逻辑变则同步更新本测试）
 function classify({ esaRec, cnameTarget, dnsRec, dnsValue }) {
@@ -56,4 +58,12 @@ test('ESA + alidns CNAME 一致 → ok', () => {
   });
   assert.equal(r.status, 'ok');
   assert.equal(r.fixable, false);
+});
+
+// 回归：自愈修复创建 ESA 加速域名时，记录值必须是回源域名 {prefix}.nas.{root}（与 deploy 一致），不是内网 URL
+test('diagnostics fix 向 enableEsaDomain 传 nasDomainOf(app, config)', () => {
+  const src = readFileSync(join(__dirname, '..', 'routes', 'diagnostics.js'), 'utf8');
+  assert.match(src, /const target = nasDomainOf\(app, config\);/);
+  assert.match(src, /enableEsaDomain\(config, domain, target, ''\)/);
+  assert.doesNotMatch(src, /enableEsaDomain\([^)]*normalizeDomain\(app\.target\)/);
 });
