@@ -18,6 +18,7 @@ const state = {
   sites: [],
   originRules: [],
   certificates: [],
+  sslList: [],
   tasks: [],
   taskDetailByKey: {},
   taskDetail: null,
@@ -118,7 +119,9 @@ async function mockFetch(url, opts = {}) {
   // Lucky 接口路径带 pathPrefix（如 /master/api/...），剥离出 /api/... 后再匹配
   const api = u.pathname.includes('/api') ? u.pathname.slice(u.pathname.indexOf('/api')) : u.pathname;
   let payload = { ret: 0 };
-  if (api === '/api/info') {
+  if (api === '/api/ssl') {
+    payload = { ret: 0, list: state.sslList || [] };
+  } else if (api === '/api/info') {
     payload = { ret: 0 };
   } else if (api === '/api/ddnstasklist') {
     payload = { ret: 0, data: state.tasks };
@@ -265,6 +268,7 @@ beforeEach(() => {
     sites: [],
     originRules: [],
     certificates: [],
+    sslList: [],
     tasks: [],
     taskDetailByKey: {},
     taskDetail: null,
@@ -985,4 +989,54 @@ test('GET /api/apps/health：状态与错误未变化时不重复写盘', async 
   const r = await http('/api/apps/health');
   assert.equal(r.data.statuses.find((s) => s.id === 'app-1').status, 'live');
   assert.equal(countConfigBackups(), before, '状态未变化不应产生新的 config 备份（未写盘）');
+});
+
+// ---------- 概览证书指标：ESA 查 *.cdn 证书（外部程序上传），Lucky 查 *.nas 证书 ----------
+
+function setupCertFixtures({ esaCerts, luckyCerts }) {
+  writeCfg(testConfig());
+  state.records = [
+    {
+      recordId: 9001,
+      recordName: 'app1.cdn.alanmaster.top',
+      recordType: 'CNAME',
+      data: { value: 'app1.cdn.alanmaster.top.a1.inittt.com' },
+      recordCname: 'app1.cdn.alanmaster.top.a1.inittt.com',
+    },
+  ];
+  state.certificates = esaCerts;
+  state.sslList = luckyCerts;
+  state.tasks = [
+    {
+      TaskKey: 'T_IPV6',
+      Records: [{ Key: 'k-nas', SyncRecordData: { type: 'AAAA', DomainName: 'alanmaster.top', SubDomainName: 'app1.nas' } }],
+    },
+  ];
+}
+
+test('GET /api/summary：ESA 有 *.cdn 证书、Lucky 有 *.nas 证书且 nas DDNS 存在 → 证书三项齐备', async () => {
+  setupCertFixtures({
+    esaCerts: [{ id: 'c1', commonName: '*.cdn.alanmaster.top', sans: ['*.cdn.alanmaster.top'] }],
+    luckyCerts: [{ Key: 's1', Remark: '*.nas.alanmaster.top', Enable: true, ExtParams: '', CertsInfo: '' }],
+  });
+  const r = await http('/api/summary');
+  assert.equal(r.status, 200);
+  const s = r.data.summary;
+  assert.equal(s.esaCdnCertificate, true);
+  assert.equal(s.luckyNasSsl, true);
+  assert.equal(s.luckyDdnsNasTask, true);
+  assert.equal(s.esaCertificates, 1);
+  assert.equal(s.luckySsl, 1);
+  assert.equal('esaNasCertificate' in s, false);
+});
+
+test('GET /api/summary：ESA 仅有 *.nas 证书不算 ESA 证书就绪（nas 证书归 Lucky）', async () => {
+  setupCertFixtures({
+    esaCerts: [{ id: 'c1', commonName: '*.nas.alanmaster.top', sans: ['*.nas.alanmaster.top'] }],
+    luckyCerts: [{ Key: 's1', Remark: '*.nas.alanmaster.top', Enable: true, ExtParams: '', CertsInfo: '' }],
+  });
+  const r = await http('/api/summary');
+  const s = r.data.summary;
+  assert.equal(s.esaCdnCertificate, false);
+  assert.equal(s.luckyNasSsl, true);
 });

@@ -21,7 +21,7 @@ function register(app) {
         luckySsl: 0,
         luckyNasSsl: false,
         esaCertificates: 0,
-        esaNasCertificate: false,
+        esaCdnCertificate: false,
         rootDomain: config.esa?.rootDomain || '',
         configured: {
           lucky: !!config.lucky?.baseUrl && (!!config.lucky?.openToken || !!(config.lucky?.account && config.lucky?.password)),
@@ -44,9 +44,10 @@ function register(app) {
           const certs = await esaListCertificates(client, config.esa.siteId, '');
           summary.esaCertificates = certs.length;
           if (summary.rootDomain) {
-            // 修：原代码查的是 `.cdn.` 包含（命名是 nas 但逻辑是 cdn），现与 nas-check 对齐查 `*.nas.${root}` SAN
-            const target = `*.nas.${summary.rootDomain}`.toLowerCase();
-            summary.esaNasCertificate = certs.some((c) =>
+            // 证书职责：*.cdn.{root} 由外部程序签发后上传至 ESA，面板只检查 ESA 上是否存在覆盖它的证书；
+            // *.nas.{root} 由 Lucky ACME 负责（见下方 luckyNasSsl），不在 ESA 上检查
+            const target = `*.cdn.${summary.rootDomain}`.toLowerCase();
+            summary.esaCdnCertificate = certs.some((c) =>
               Array.isArray(c.sans) && c.sans.some((s) => String(s).toLowerCase() === target),
             );
           }

@@ -54,10 +54,10 @@ export async function refreshSummary() {
     setText('health-metric-apps', total > 0 ? `${total}${errorApps.length ? ` / ${errorApps.length} 异常` : ''}` : '—', errorApps.length ? 'warn' : 'ok');
     setText('health-metric-cdn', s.esaPanelDomains ? `${s.esaPanelDomains} 加速` : '—', s.esaPanelDomains ? 'ok' : 'muted');
     setText('health-metric-lucky', s.lucky?.ok ? 'OK' : (s.lucky?.error ? '异常' : '—'), s.lucky?.ok ? 'ok' : (s.lucky?.error ? 'danger' : 'muted'));
-    const certOk = s.esaNasCertificate && s.luckyNasSsl && s.luckyDdnsNasTask;
+    const certOk = s.esaCdnCertificate && s.luckyNasSsl && s.luckyDdnsNasTask;
     const certDetail = [
-      s.esaNasCertificate ? '✓ ESA' : '✗ ESA',
-      s.luckyNasSsl ? '✓ SSL' : '✗ SSL',
+      s.esaCdnCertificate ? '✓ ESA(*.cdn)' : '✗ ESA(*.cdn)',
+      s.luckyNasSsl ? '✓ Lucky(*.nas)' : '✗ Lucky(*.nas)',
       s.luckyDdnsNasTask ? '✓ DDNS' : '✗ DDNS',
     ].join(' ');
     setText('health-metric-cert', certOk ? '齐备' : '缺失', certOk ? 'ok' : 'warn', certDetail);
