@@ -15,6 +15,7 @@ const { CONFIG_PATH } = require('../lib/config');
 const { SNAPSHOT_DIR, saveSnapshot } = require('../lib/snapshots');
 const { readConfig, writeConfig } = require('../lib/config');
 const lucky = require('../lib/lucky');
+const { probeUrl } = require('../lib/health');
 
 // ---------- P0-1 normalizeTarget 仅允许 http/https ----------
 
@@ -375,5 +376,51 @@ test('saveSnapshot 同秒连续两次产生不同文件（crypto 随机后缀）
     // 清理两个文件
     try { fs.unlinkSync(a); } catch {}
     try { fs.unlinkSync(b); } catch {}
+  }
+});
+
+// ---------- probeUrl 判定口径：4xx 可达、5xx/网络错误失败 ----------
+
+for (const status of [401, 403, 404]) {
+  test(`probeUrl: HTTP ${status} 视为可达 ok=true`, async () => {
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async () => ({ status, ok: false });
+      const r = await probeUrl('https://probe.cdn.example');
+      assert.equal(r.ok, true, `HTTP ${status} 应视为链路可达`);
+      assert.equal(r.status, status);
+      assert.equal(r.error, undefined);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+}
+
+test('probeUrl: HTTP 502 视为失败 ok=false 且 error=HTTP 502', async () => {
+  const realFetch = global.fetch;
+  try {
+    global.fetch = async () => ({ status: 502, ok: false });
+    const r = await probeUrl('https://probe.cdn.example');
+    assert.equal(r.ok, false);
+    assert.equal(r.status, 502);
+    assert.equal(r.error, 'HTTP 502');
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test('probeUrl: 网络错误仍失败并给出可读提示', async () => {
+  const realFetch = global.fetch;
+  try {
+    global.fetch = async () => {
+      const e = new TypeError('fetch failed');
+      e.cause = { code: 'ENOTFOUND' };
+      throw e;
+    };
+    const r = await probeUrl('https://probe.cdn.example');
+    assert.equal(r.ok, false);
+    assert.match(r.error, /DNS 未解析/);
+  } finally {
+    global.fetch = realFetch;
   }
 });

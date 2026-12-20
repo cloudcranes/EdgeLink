@@ -108,6 +108,11 @@ async function mockFetch(url, opts = {}) {
   if (serverOrigin && u.origin === serverOrigin) {
     return realFetch(url, opts);
   }
+  // 连通自检探测：按 hostname 返回指定状态码（默认 200），不走 Lucky API 分支
+  if (Object.prototype.hasOwnProperty.call(state.healthByHost, u.hostname)) {
+    const code = state.healthByHost[u.hostname];
+    return { status: code, ok: code >= 200 && code < 300, text: async () => '' };
+  }
   const method = (opts.method || 'GET').toUpperCase();
   state.fetchCalls.push({ url: String(url), method, body: opts.body ? JSON.parse(opts.body) : undefined });
   // Lucky 接口路径带 pathPrefix（如 /master/api/...），剥离出 /api/... 后再匹配
@@ -280,6 +285,7 @@ beforeEach(() => {
   state.ddnsPutFail = false;
   state.onRulePut = null;
   state.rulesFail = false;
+  state.healthByHost = {};
   writeCfg(testConfig());
 });
 
@@ -896,4 +902,87 @@ test('GET /api/status：Lucky 不可读时回退本地 TCP 探测', async () => 
   assert.equal(r.data.status.lucky.ok, false);
   assert.equal(r.data.status.gateway.listening, false);
   assert.equal(r.data.status.gateway.error, '无法连接本地回源端口');
+});
+
+// ---------- 连通自检回写应用状态：概览异常状态不陈旧 ----------
+
+const countConfigBackups = () =>
+  fs.readdirSync(path.dirname(CFG)).filter((n) => n.startsWith('config.json.backup-')).length;
+
+test('GET /api/apps/health：探测成功把陈旧 failed 状态同步回 live 并落盘', async () => {
+  const cfg = testConfig();
+  cfg.apps = [
+    {
+      id: 'app-stale',
+      prefix: 'agent',
+      name: 'deepseek',
+      target: 'http://192.168.1.119:61067',
+      status: 'failed',
+      lastError: '探测失败：CERT_HAS_EXPIRED',
+      lastCheckedAt: '2026-12-12T18:11:05.856Z',
+    },
+  ];
+  writeCfg(cfg);
+  state.healthByHost['agent.cdn.alanmaster.top'] = 200;
+  const r = await http('/api/apps/health');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.results[0].checks[0].ok, true);
+  const st = r.data.statuses.find((s) => s.id === 'app-stale');
+  assert.equal(st.status, 'live');
+  assert.equal(st.lastError, '');
+  assert.equal(st.lastCheckedAt, r.data.checkedAt);
+  const saved = JSON.parse(fs.readFileSync(CFG, 'utf8')).apps.find((a) => a.id === 'app-stale');
+  assert.equal(saved.status, 'live');
+  assert.equal(saved.lastError, '');
+});
+
+test('GET /api/apps/health：4xx 判为可达 live，5xx 判为 failed 且 error=HTTP 5xx', async () => {
+  const cfg = testConfig();
+  cfg.apps = [
+    { id: 'a-401', prefix: 'magpie', name: 'magpie', target: 'http://192.168.1.70:3430', status: 'failed', lastError: 'HTTP 401' },
+    { id: 'a-502', prefix: 'test', name: '测试', target: 'http://192.168.1.50:8080', status: 'live', lastError: '' },
+  ];
+  writeCfg(cfg);
+  state.healthByHost['magpie.cdn.alanmaster.top'] = 401;
+  state.healthByHost['test.cdn.alanmaster.top'] = 502;
+  const r = await http('/api/apps/health');
+  const byId = Object.fromEntries(r.data.statuses.map((s) => [s.id, s]));
+  assert.equal(byId['a-401'].status, 'live');
+  assert.equal(byId['a-401'].lastError, '');
+  assert.equal(byId['a-502'].status, 'failed');
+  assert.equal(byId['a-502'].lastError, 'HTTP 502');
+  const saved = JSON.parse(fs.readFileSync(CFG, 'utf8'));
+  assert.equal(saved.apps.find((a) => a.id === 'a-502').status, 'failed');
+  assert.equal(saved.apps.find((a) => a.id === 'a-502').lastError, 'HTTP 502');
+});
+
+test('GET /api/apps/health：部署轮询进行中（活跃 timer）不覆盖 building 状态', async () => {
+  writeCfgWithApp();
+  const cfg = server.readConfig();
+  cfg.apps[0].status = 'building';
+  cfg.apps[0].lastError = '';
+  server.writeConfig(cfg);
+  server.liveCheckState.set('app-1', {
+    timer: setTimeout(() => {}, 60000), attempts: 1, lastUrl: '', lastError: '', lastCheckedAt: '',
+  });
+  try {
+    state.healthByHost['app1.cdn.alanmaster.top'] = 502;
+    const r = await http('/api/apps/health');
+    const st = r.data.statuses.find((s) => s.id === 'app-1');
+    assert.equal(st.status, 'building');
+    const saved = JSON.parse(fs.readFileSync(CFG, 'utf8')).apps.find((a) => a.id === 'app-1');
+    assert.equal(saved.status, 'building');
+  } finally {
+    clearTimeout(server.liveCheckState.get('app-1').timer);
+    server.liveCheckState.delete('app-1');
+  }
+});
+
+test('GET /api/apps/health：状态与错误未变化时不重复写盘', async () => {
+  writeCfgWithApp();
+  state.healthByHost['app1.cdn.alanmaster.top'] = 200;
+  const before = countConfigBackups();
+  const r = await http('/api/apps/health');
+  assert.equal(r.data.statuses.find((s) => s.id === 'app-1').status, 'live');
+  assert.equal(countConfigBackups(), before, '状态未变化不应产生新的 config 备份（未写盘）');
 });

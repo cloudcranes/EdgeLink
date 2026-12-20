@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { cdnDomainFor, fillFormFromConfig, getRootDomain, nasDomainFor, saveConfig, setConfig, state } from './state.js';
+import { applyAppStatuses, cdnDomainFor, fillFormFromConfig, getRootDomain, nasDomainFor, saveConfig, setConfig, state } from './state.js';
 import { appendLog, confirmDialog, copyText, escapeHtml, refreshIcons, setSaveState, showBanner, showToast } from './ui.js';
 import { refreshSummary } from './summary.js';
 const $ = (id) => document.getElementById(id);
@@ -568,6 +568,11 @@ export async function runAppHealth() {
       })
       .join('');
     box.innerHTML = rows || '<div class="empty-state"><i data-lucide="inbox"></i><span>暂无应用，先添加一个。</span></div>';
+    // 服务端已把探测结果落盘：同步内存状态并刷新应用卡与概览异常条
+    if (applyAppStatuses(data.statuses)) {
+      renderApps();
+      refreshSummary();
+    }
     appendLog('连通自检', 'ok', `已探测 ${(data.results || []).length} 个应用`);
   } catch (error) {
     box.innerHTML = `<div class="audit-item error"><i data-lucide="x-circle"></i><span>${escapeHtml(error.message)}</span></div>`;

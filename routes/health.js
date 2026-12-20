@@ -3,7 +3,7 @@
 // 故仅探测 cdn 公网加速域名的可达性。
 const { HEALTH_H_MAX_POINTS } = require('../lib/constants');
 const { readConfig } = require('../lib/config');
-const { probeUrl, cdnProbeUrl, appendHealthHistory, readHealthHistory } = require('../lib/health');
+const { probeUrl, cdnProbeUrl, appendHealthHistory, readHealthHistory, syncAppStatusesFromHealth } = require('../lib/health');
 const { asyncHandler } = require('../utils/http');
 
 function register(app) {
@@ -27,8 +27,11 @@ function register(app) {
         }),
       );
 
-      appendHealthHistory(results, new Date().toISOString());
-      res.json({ ok: true, results, checkedAt: new Date().toISOString() });
+      const checkedAt = new Date().toISOString();
+      appendHealthHistory(results, checkedAt);
+      // 探测结果同步回应用状态（概览/应用卡不再停留在旧部署时的异常结论）
+      const statuses = syncAppStatusesFromHealth(results, checkedAt);
+      res.json({ ok: true, results, checkedAt, statuses });
     }),
   );
 

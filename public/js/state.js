@@ -127,6 +127,25 @@ export function setConfig(config) {
   document.dispatchEvent(new CustomEvent('config-changed'));
 }
 
+// 用服务端连通自检返回的权威状态回写内存应用列表（不触发 config-changed，避免清脏标记）。
+// 返回是否有变化，供调用方决定是否重渲染应用卡与概览异常条。
+export function applyAppStatuses(statuses) {
+  if (!Array.isArray(statuses)) return false;
+  const apps = state.config?.apps || [];
+  let changed = false;
+  for (const s of statuses) {
+    const app = apps.find((a) => String(a.id) === String(s.id));
+    if (!app) continue;
+    if (app.status !== s.status || (app.lastError || '') !== (s.lastError || '')) {
+      app.status = s.status;
+      app.lastError = s.lastError || '';
+      app.lastCheckedAt = s.lastCheckedAt || app.lastCheckedAt || '';
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export async function loadConfig() {
   const data = await api.loadConfig();
   setConfig(data.config);

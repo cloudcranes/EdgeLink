@@ -1,7 +1,7 @@
 import { api, getToken } from './api.js';
 import { addOrUpdateApp, closeAppDetailModal, closeDrawer, closeQrModal, deleteApp, deployApps, editApp, openAppDetailModal, openDrawer, renderApps, runAppHealth, showQrModal } from './apps.js';
 import { renderPerfLineChart } from './charts.js';
-import { fillFormFromConfig, gatherConfig, loadConfig, renderSiteSelect, saveConfig, state } from './state.js';
+import { applyAppStatuses, fillFormFromConfig, gatherConfig, loadConfig, renderSiteSelect, saveConfig, state } from './state.js';
 import { refreshStatus } from './status.js';
 import { appendLog, clearLogs, confirmDialog, copyText, openDomain, refreshIcons, setSaveState, showBanner, showToast } from './ui.js';
 import { importLuckyRule, enableEsaForRule, enableAllEsa, editEsaRecord, deleteEsaRecord, loadExistingRules, renderExistingRules } from './existing.js';
@@ -824,6 +824,11 @@ async function refreshPerf() {
         .then((r) => r.json())
         .catch(() => ({ series: {} })),
     ]);
+    // 探测结果已由服务端回写并落盘：同步内存状态，概览异常条/健康率/应用卡即时更新
+    if (applyAppStatuses(health.statuses)) {
+      renderApps();
+      refreshSummary();
+    }
     // 延迟历史只显示活跃应用的 cdn 折线（nas 不再探测，遗留 :nas 序列一律忽略）
     const activeIds = new Set();
     for (const r of health.results || []) {
