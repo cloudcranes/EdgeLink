@@ -127,7 +127,7 @@ async function mockFetch(url, opts = {}) {
     state.calls.ddnsPuts.push(JSON.parse(opts.body));
     payload = { ret: 0 };
   } else if (api === '/api/webservice/rules') {
-    payload = { ret: 0, ruleList: state.rules };
+    payload = state.rulesFail ? { ret: 1, msg: 'Lucky 不可用' } : { ret: 0, ruleList: state.rules };
   } else if (/^\/api\/webservice\/rule\//.test(api) && method === 'PUT') {
     state.calls.rulePuts.push(JSON.parse(opts.body));
     if (state.onRulePut) await state.onRulePut(JSON.parse(opts.body));
@@ -279,6 +279,7 @@ beforeEach(() => {
   state.fetchCalls = [];
   state.ddnsPutFail = false;
   state.onRulePut = null;
+  state.rulesFail = false;
   writeCfg(testConfig());
 });
 
@@ -843,4 +844,56 @@ test('同步 throw（express.json + 路由 throw）走统一 errorMiddleware 返
   assert.equal(r.status, 500);
   assert.equal(r.data.ok, false);
   assert.match(r.data.error, /无效的快照文件/);
+});
+
+// ---------- 回源端口状态：Lucky 可读时以网关规则为准（容器内不误报） ----------
+
+test('GET /api/status：Lucky 可读且网关规则启用 → listening=true（本地 8443 无监听也不误报）', async () => {
+  writeCfg(testConfig());
+  state.rules = [
+    {
+      RuleKey: 'gw-rule',
+      RuleName: '',
+      ListenPort: 8443,
+      Network: 'tcp6',
+      Enable: true,
+      ProxyList: [{ Key: 'lucky-esa-app-1', Domains: ['app1.nas.alanmaster.top'], Locations: ['http://192.168.1.50:8080'], Enable: true }],
+    },
+  ];
+  const r = await http('/api/status');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.status.lucky.ok, true);
+  assert.equal(r.data.status.gateway.listening, true);
+  assert.equal(r.data.status.gateway.error, '');
+});
+
+test('GET /api/status：网关规则 Enable=false → listening=false 且提示未启用', async () => {
+  writeCfg(testConfig());
+  state.rules = [
+    { RuleKey: 'gw-rule', RuleName: 'lucky-esa-gateway', ListenPort: 8443, Enable: false, ProxyList: [] },
+  ];
+  const r = await http('/api/status');
+  assert.equal(r.data.status.gateway.listening, false);
+  assert.match(r.data.status.gateway.error, /未启用/);
+});
+
+test('GET /api/status：Lucky 可读但无网关规则 → listening=false 且提示未找到', async () => {
+  writeCfg(testConfig());
+  state.rules = [];
+  const r = await http('/api/status');
+  assert.equal(r.data.status.lucky.ok, true);
+  assert.equal(r.data.status.gateway.listening, false);
+  assert.match(r.data.status.gateway.error, /未找到/);
+});
+
+test('GET /api/status：Lucky 不可读时回退本地 TCP 探测', async () => {
+  const cfg = testConfig();
+  cfg.gateway.listenIp = '127.0.0.1';
+  cfg.gateway.listenPort = 59999;
+  writeCfg(cfg);
+  state.rulesFail = true;
+  const r = await http('/api/status');
+  assert.equal(r.data.status.lucky.ok, false);
+  assert.equal(r.data.status.gateway.listening, false);
+  assert.equal(r.data.status.gateway.error, '无法连接本地回源端口');
 });
