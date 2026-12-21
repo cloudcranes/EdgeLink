@@ -1,8 +1,8 @@
 // 运行时状态：Lucky / ESA / 网关端口
 const net = require('net');
-const { GATEWAY_RULE_NAME, ESA_RULE_PREFIX } = require('../lib/constants');
+const { ESA_RULE_PREFIX } = require('../lib/constants');
 const { readConfig } = require('../lib/config');
-const { getLuckyRules, isManagedProxyKey } = require('../lib/lucky');
+const { getLuckyRules, isManagedProxyKey, findGatewayRule } = require('../lib/lucky');
 const { getEsaClient, esaListOriginRules, esaErrorMessage } = require('../lib/esa');
 const { asyncHandler } = require('../utils/http');
 
@@ -59,11 +59,7 @@ async function getRuntimeStatus(config) {
     try {
       const { rules } = await getLuckyRules(config);
       result.lucky.ok = true;
-      gatewayRule = rules.find(
-        (rule) =>
-          rule.RuleName === GATEWAY_RULE_NAME ||
-          Number(rule.ListenPort) === (Number(config.gateway.listenPort) || 8443),
-      ) || null;
+      gatewayRule = findGatewayRule(rules, config);
       result.lucky.gatewayRule = !!gatewayRule;
       result.lucky.managedProxies = gatewayRule
         ? gatewayRule.ProxyList.filter((proxy) => isManagedProxyKey(proxy.Key)).length

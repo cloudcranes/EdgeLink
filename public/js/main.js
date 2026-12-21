@@ -1,9 +1,9 @@
-import { api, getToken } from './api.js';
-import { addOrUpdateApp, closeAppDetailModal, closeDrawer, closeQrModal, deleteApp, deployApps, editApp, openAppDetailModal, openDrawer, renderApps, runAppHealth, showQrModal } from './apps.js';
+import { api, getToken, setToken } from './api.js';
+import { addOrUpdateApp, applyBatchPatch, applyPreset, batchDeleteSelected, batchDeploySelected, batchExportSelected, batchRecheckSelected, closeAppDetailModal, closeDrawer, closeImportModal, closeQrModal, confirmImportApp, deleteApp, deployApps, editApp, exportAppFile, findPreset, handleDiagnoseAction, loadAppHistory, loadPresets, openAppDetailModal, openDrawer, openImportModal, refreshImportPreview, renderApps, runAppDiagnose, runAppHealth, saveTemplateFromForm, setAppSelected, setVisibleAppsSelection, showQrModal, syncBatchPatchValueOptions, toggleGroupCollapsed } from './apps.js';
 import { renderPerfLineChart } from './charts.js';
-import { applyAppStatuses, fillFormFromConfig, gatherConfig, loadConfig, renderSiteSelect, saveConfig, state } from './state.js';
+import { applyAppStatuses, fillFormFromConfig, gatherConfig, loadConfig, renderSiteSelect, saveConfig, setConfig, state } from './state.js';
 import { refreshStatus } from './status.js';
-import { appendLog, clearLogs, confirmDialog, copyText, openDomain, refreshIcons, setSaveState, showBanner, showToast } from './ui.js';
+import { appendLog, clearLogs, confirmDialog, copyText, escapeHtml, openDomain, refreshIcons, setSaveState, showBanner, showToast } from './ui.js';
 import { importLuckyRule, enableEsaForRule, enableAllEsa, editEsaRecord, deleteEsaRecord, loadExistingRules, renderExistingRules } from './existing.js';
 import { refreshQuickStart } from './quickstart.js';
 import { refreshSummary } from './summary.js';
@@ -11,6 +11,12 @@ import { bindDdnsDeleteHandler, refreshDdns } from './ddns.js';
 import { closeExistingEsaModal, closeExistingLuckyModal, openExistingEsaModal, openExistingLuckyModal } from './existing.js';
 import { bindMaintenance, fixAudit, refreshSnapshots, runAudit, runPortPrecheck } from './maintenance.js';
 import { initBasicAuth, renderBasicAuth } from './settings.js';
+import { initNotifyUI } from './notify-ui.js';
+import { initSchedulerUI } from './scheduler-ui.js';
+import { initTokensUI } from './tokens-ui.js';
+import { initBackupUI } from './backup-ui.js';
+import { initAlertsUI, refreshAlerts } from './alerts.js';
+import { refreshHistory } from './history.js';
 
 // 与 server.js 中 PROXY_KEY_PREFIX + managedProxyKey 对齐：lucky-esa-<appId>
 const PROXY_KEY_PREFIX = 'lucky-esa-';
@@ -24,10 +30,10 @@ const VALID_THEMES = ['neon', 'aurora', 'brutal-sun', 'brutal-ocean', 'brutal-be
 function applyTheme(theme) {
   if (!VALID_THEMES.includes(theme)) theme = 'brutal-sun';
   document.documentElement.setAttribute('data-theme', theme);
-  const icon = document.querySelector('#theme-toggle i');
+  const icon = document.querySelector('#theme-toggle i, #theme-toggle svg[data-lucide]');
   if (icon) {
-    // 用调色板标识多主题切换入口
-    icon.dataset.lucide = 'palette';
+    // 用调色板标识多主题切换入口（refreshIcons 后原 <i> 已被替换为 <svg>，需重新查询）
+    icon.setAttribute('data-lucide', 'palette');
     window.lucide?.createIcons();
   }
   document.querySelectorAll('.theme-option').forEach((btn) => {
@@ -121,19 +127,59 @@ async function regenerateToken() {
   }
   try {
     const data = await api.regenerateToken();
-    showBanner(`新口令：${data.token}（请复制保存，刷新后使用）`, 'ok');
+    setToken(data.token);
+    if (state.config?.panel) {
+      state.config.panel.token = data.token;
+    }
+    showBanner('新口令：' + data.token + '（已写入当前会话，请立即复制保存；刷新页面后需重新输入）', 'ok', { persistent: true, copy: data.token });
     refreshPanelTokenStatus();
   } catch (error) {
     showBanner(error.message, 'err');
   }
 }
 
+// 统计仍生效的 API Token：未吊销、未过期且 hash/salt 完整（与 middleware/auth.js 判定一致）
+export function countActiveApiTokens(panel) {
+  const tokens = Array.isArray(panel?.tokens) ? panel.tokens : [];
+  const now = Date.now();
+  return tokens.filter((record) => {
+    if (!record || typeof record !== 'object') return false;
+    if (record.revokedAt) return false;
+    if (record.expiresAt) {
+      const expiresMs = Date.parse(record.expiresAt);
+      if (Number.isFinite(expiresMs) && expiresMs < now) return false;
+    }
+    return (
+      typeof record.hash === 'string' &&
+      record.hash.length > 0 &&
+      typeof record.salt === 'string' &&
+      record.salt.length > 0
+    );
+  }).length;
+}
+
+// 面板实际鉴权状态：面板口令或有效 API Token 任一存在都会强制认证
+export function panelAuthStatusText(panel) {
+  if (panel?.token) return '已开启（口令）';
+  if (countActiveApiTokens(panel) > 0) return '已开启（API Token 生效）';
+  return '未开启';
+}
+
 async function clearPanelToken() {
-  if (!(await confirmDialog({ title: '关闭访问口令', message: '关闭访问口令？之后局域网任何人可访问面板。', okLabel: '关闭', danger: true }))) {
+  const activeTokens = countActiveApiTokens(state.config?.panel);
+  const message =
+    activeTokens > 0
+      ? `关闭访问口令？关闭后仍有 ${activeTokens} 个 API Token 生效，当前会话将失效，需改用 admin 作用域 API Token 访问（或先吊销全部 Token）。`
+      : '关闭访问口令？之后局域网任何人可访问面板。';
+  if (!(await confirmDialog({ title: '关闭访问口令', message, okLabel: '关闭', danger: true }))) {
     return;
   }
   try {
     await api.clearToken();
+    setToken('');
+    if (state.config?.panel) {
+      state.config.panel.token = '';
+    }
     showBanner('已关闭访问口令', 'ok');
     refreshPanelTokenStatus();
   } catch (error) {
@@ -146,7 +192,7 @@ function refreshPanelTokenStatus() {
   if (!status) {
     return;
   }
-  status.value = state.config?.panel?.token ? '已开启（token 已保存）' : '未开启';
+  status.value = panelAuthStatusText(state.config?.panel);
 }
 
 async function exportConfig() {
@@ -187,13 +233,10 @@ async function importConfigFromFile(file) {
     const data = await api.importConfig(parsed);
     showBanner('配置已导入，页面刷新中…', 'ok');
     appendLog('导入配置', 'ok', '配置已导入');
-    // 重新加载配置到表单
-    state.config = data.config;
+    // 通过 setConfig 触发 config-changed：刷新应用、预设/模板缓存、口令状态并清除未保存标记
+    setConfig(data.config);
     fillFormFromConfig(data.config);
-    renderApps();
-    refreshQuickStart();
     refreshSummary();
-    refreshPanelTokenStatus();
     setSaveState('已保存', true);
   } catch (error) {
     appendLog('导入配置', 'error', error.message);
@@ -218,6 +261,8 @@ function navigate() {
   const titleEl = document.getElementById('topbar-title');
   if (titleEl) titleEl.textContent = titleMap[target] || 'EdgeLink';
   window.scrollTo({ top: 0 });
+  if (target === 'logs') refreshHistory();
+  if (target === 'overview') refreshAlerts();
 }
 
 function closeAllRowMenus() {
@@ -234,6 +279,41 @@ function bindEvents() {
     }
   });
   document.getElementById('app-form').addEventListener('submit', addOrUpdateApp);
+  // 应用模板 / 预设：选择预设仅预填模板字段；「另存为模板」保存当前表单
+  document.getElementById('app-preset-select')?.addEventListener('change', (event) => {
+    const preset = findPreset(event.target.value);
+    if (preset) applyPreset(preset);
+  });
+  document.getElementById('app-save-template')?.addEventListener('click', () => {
+    saveTemplateFromForm();
+  });
+  // 单应用导入弹窗：打开 / 选择文件 / 文本输入预览 / 确认导入 / 关闭
+  document.getElementById('app-import-btn')?.addEventListener('click', openImportModal);
+  document.getElementById('app-import-file')?.addEventListener('change', async (event) => {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    try {
+      const text = typeof file.text === 'function' ? await file.text() : '';
+      const textarea = document.getElementById('app-import-text');
+      if (textarea) textarea.value = text;
+      refreshImportPreview();
+    } catch (error) {
+      showToast(`读取文件失败：${error && error.message ? error.message : String(error)}`, 'err');
+    }
+    event.target.value = '';
+  });
+  document.getElementById('app-import-text')?.addEventListener('input', refreshImportPreview);
+  document.getElementById('app-import-confirm')?.addEventListener('click', () => {
+    confirmImportApp();
+  });
+  const appImportModal = document.getElementById('app-import-modal');
+  if (appImportModal) {
+    appImportModal.addEventListener('click', (event) => {
+      if (event.target === appImportModal || event.target.closest('[data-close-app-import]')) {
+        closeImportModal();
+      }
+    });
+  }
   document.getElementById('save-config').addEventListener('click', () =>
     saveConfig().catch((error) => appendLog('保存配置', 'error', error.message)),
   );
@@ -255,12 +335,26 @@ function bindEvents() {
   document.getElementById('esa-site-select').addEventListener('change', (event) => {
     document.getElementById('esa-site-id').value = event.target.value;
   });
+  // 操作历史：刷新按钮 + 动作/状态筛选
+  document.getElementById('op-history-refresh')?.addEventListener('click', refreshHistory);
+  document.getElementById('op-history-action')?.addEventListener('change', refreshHistory);
+  document.getElementById('op-history-status')?.addEventListener('change', refreshHistory);
   document.getElementById('gateway-origin-scheme').addEventListener('change', (event) => {
     if (event.target.value === 'https') {
       document.getElementById('gateway-enable-tls').checked = true;
     }
   });
   document.getElementById('app-cards').addEventListener('click', async (event) => {
+    // 分组头：折叠 / 展开分组
+    const groupToggle = event.target.closest('[data-group-toggle]');
+    if (groupToggle) {
+      toggleGroupCollapsed(groupToggle.dataset.groupToggle);
+      return;
+    }
+    // 卡片选择复选框：仅切换选中，不触发行点击打开详情
+    if (event.target.closest('.app-card-select')) {
+      return;
+    }
     // 卡内按钮：重试 / 三点菜单
     const cardAction = event.target.closest('[data-card-action]');
     if (cardAction) {
@@ -292,6 +386,12 @@ function bindEvents() {
       openAppDetailModal(card.dataset.appId);
     }
   });
+  // 应用卡片复选框：切换批量选中集合
+  document.getElementById('app-cards').addEventListener('change', (event) => {
+    const box = event.target.closest('.app-card-select');
+    if (!box) return;
+    setAppSelected(box.dataset.selectId, box.checked === true);
+  });
   // 侧边抽屉：应用开关（反代/加速/网页认证）
   document.getElementById('drawer-body').addEventListener('change', async (event) => {
     const input = event.target.closest('input[data-app-toggle]');
@@ -302,25 +402,46 @@ function bindEvents() {
     const app = apps.find((a) => a.id === id);
     if (!app) return;
     const previous = app[field];
+    if (previous === input.checked) return;
     app[field] = input.checked;
+    const label = field === 'luckyEnabled' ? '反代' : field === 'esaEnabled' ? '加速' : '网页认证';
+    let luckySynced = false;
+    let saved = false;
     try {
+      // 先同步 Lucky 子规则，再落盘配置；任一步失败都完整回滚
+      if (field === 'luckyEnabled' || field === 'webAuth') {
+        await api.toggleLuckyProxy(managedProxyKey(id), field, input.checked);
+        luckySynced = true;
+      }
       await saveConfig(false);
+      saved = true;
       setSaveState('已保存', true);
-      appendLog('应用开关', 'ok', `${app.name || app.prefix}：${field === 'luckyEnabled' ? '反代' : field === 'esaEnabled' ? '加速' : '网页认证'} ${input.checked ? '开' : '关'}`);
-      if (field === 'webAuth' || field === 'luckyEnabled') {
+      appendLog('应用开关', 'ok', `${app.name || app.prefix}：${label} ${input.checked ? '开' : '关'}`);
+      if (luckySynced) {
+        appendLog('Lucky 子规则', 'ok', `${app.name || app.prefix}：${label} 已即时同步到 Lucky`);
+      }
+    } catch (error) {
+      app[field] = previous;
+      input.checked = previous;
+      // 尽力回滚已生效的副作用，回滚失败不覆盖原始错误
+      if (saved) {
         try {
-          await api.toggleLuckyProxy(managedProxyKey(id), field, input.checked);
-          appendLog('Lucky 子规则', 'ok', `${app.name || app.prefix}：${field === 'luckyEnabled' ? '反代' : '网页认证'} 已即时同步到 Lucky`);
-        } catch (error) {
-          input.checked = previous;
-          app[field] = previous;
-          appendLog('Lucky 子规则', 'error', `${app.name || app.prefix}：${error.message}`);
+          await saveConfig(false);
+        } catch {
+          // 回滚磁盘配置失败：保留原始错误
         }
       }
-      renderApps();
-    } catch (error) {
-      input.checked = !input.checked;
+      if (luckySynced) {
+        try {
+          await api.toggleLuckyProxy(managedProxyKey(id), field, previous);
+        } catch {
+          // 回滚 Lucky 子规则失败：保留原始错误
+        }
+      }
       appendLog('应用开关', 'error', error.message);
+      showToast(error.message, 'err');
+    } finally {
+      renderApps();
     }
   });
   // 侧边抽屉：内嵌动作按钮（复制/打开/同步/二维码/编辑/删除）
@@ -348,6 +469,8 @@ function bindEvents() {
     } else if (action === 'edit') {
       closeDrawer();
       editApp(id);
+    } else if (action === 'export-app') {
+      await exportAppFile(id);
     } else if (action === 'delete') {
       closeDrawer();
       deleteApp(id);
@@ -369,6 +492,34 @@ function bindEvents() {
       window.open(url, '_blank', 'noopener');
     }
   });
+  // 侧边抽屉：故障诊断触发与步骤修复动作
+  document.getElementById('drawer-body').addEventListener('click', async (event) => {
+    // 历史 / 可用率：24h / 7d 时间窗口切换
+    const rangeBtn = event.target.closest('button[data-history-range]');
+    if (rangeBtn) {
+      const wrap = rangeBtn.closest('[data-history-app-id]');
+      const appId = wrap ? wrap.dataset.historyAppId : '';
+      const range = rangeBtn.dataset.historyRange || '24h';
+      wrap?.querySelectorAll('button[data-history-range]').forEach((btn) => {
+        const active = btn === rangeBtn;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+      await loadAppHistory(appId, range);
+      return;
+    }
+    const actionBtn = event.target.closest('button[data-diagnose-action]');
+    if (actionBtn) {
+      const fixAction = actionBtn.dataset.diagnoseAction;
+      const appId = actionBtn.dataset.appId || '';
+      await handleDiagnoseAction(fixAction, appId);
+      return;
+    }
+    const runBtn = event.target.closest('button[data-drawer-action="diagnose"]');
+    if (runBtn) {
+      await runAppDiagnose(runBtn.dataset.id || '');
+    }
+  });
   // 抽屉关闭（背景 / 关闭按钮 / Esc）
   document.getElementById('drawer-close').addEventListener('click', closeDrawer);
   document.getElementById('drawer-backdrop').addEventListener('click', closeDrawer);
@@ -376,6 +527,7 @@ function bindEvents() {
     if (event.key === 'Escape') {
       closeDrawer();
       closeQrModal();
+      closeImportModal();
     }
   });
   // 异常悬浮按钮 → 切换到应用 tab 并打开第一个异常 app 的抽屉
@@ -394,9 +546,8 @@ function bindEvents() {
     const mode = btn.dataset.mode;
     if (mode === 'fix-cname' || mode === 'fix-cname-retry') {
       btn.disabled = true;
-      const originalHtml = btn.innerHTML;
       const setProgress = (done, total, current) => {
-        btn.innerHTML = `<i data-lucide="loader-circle"></i><span>修复 ${done}/${total}${current ? ` · ${current}` : ''}</span>`;
+        btn.innerHTML = `<i data-lucide="loader-circle"></i><span>修复 ${done}/${total}${current ? ` · ${escapeHtml(current)}` : ''}</span>`;
         window.lucide?.createIcons();
       };
       setProgress(0, 0, mode === 'fix-cname-retry' ? '加载失败项…' : '查询中…');
@@ -433,10 +584,9 @@ function bindEvents() {
         appendLog('一键修复', 'ok', `已尝试修复 ${targets.length} 个，${fixed} 个成功`);
         showToast(`已修复 ${fixed}/${targets.length} 个 ESA CNAME`, 'ok');
       } finally {
+        // refreshSummary 已根据当前 failedItems 重画了 banner / 失败下拉 / 按钮，不覆盖其文案
         await refreshSummary();
-        if (btn.hidden) return;
-        // refreshSummary 已根据当前 failedItems 重画了 banner / 失败下拉 / 按钮
-        // 不需要在这里覆盖按钮文案
+        btn.disabled = false;
       }
       return;
     }
@@ -458,9 +608,8 @@ function bindEvents() {
     const menu = document.getElementById('pending-failed-menu');
     if (menu) menu.removeAttribute('open');
     const btn = document.getElementById('pending-banner-action');
-    const originalHtml = btn.innerHTML;
     btn.disabled = true;
-    btn.innerHTML = `<i data-lucide="loader-circle"></i><span>重试 ${domain}</span>`;
+    btn.innerHTML = `<i data-lucide="loader-circle"></i><span>重试 ${escapeHtml(domain)}</span>`;
     window.lucide?.createIcons();
     try {
       const { fixEsaCname, getFailedItems, removeFailedItem, addFailedItem } = await import('./summary.js');
@@ -478,10 +627,9 @@ function bindEvents() {
         showToast(`${domain} 修复失败：${error.message}`, 'err');
       }
     } finally {
+      // refreshSummary 已重画 banner / 失败下拉 / 按钮，不再用旧快照覆盖新文案
       await refreshSummary();
-      if (btn.hidden) return;
       btn.disabled = false;
-      btn.innerHTML = originalHtml;
       window.lucide?.createIcons();
     }
   });
@@ -500,7 +648,24 @@ function bindEvents() {
   // 应用搜索/分组过滤
   document.getElementById('app-search').addEventListener('input', renderApps);
   document.getElementById('app-group-filter').addEventListener('change', renderApps);
+  // 批量操作工具区：全选当前可见、批量栏按钮、批量修改字段联动
+  document.getElementById('app-select-all').addEventListener('change', (event) => {
+    setVisibleAppsSelection(event.target.checked === true);
+  });
+  document.getElementById('app-batch-bar').addEventListener('click', (event) => {
+    const btn = event.target.closest('button[data-batch-action]');
+    if (!btn) return;
+    const action = btn.dataset.batchAction;
+    if (action === 'recheck') batchRecheckSelected();
+    else if (action === 'deploy') batchDeploySelected();
+    else if (action === 'export') batchExportSelected();
+    else if (action === 'delete') batchDeleteSelected();
+  });
+  document.getElementById('batch-patch-field').addEventListener('change', syncBatchPatchValueOptions);
+  document.getElementById('batch-patch-apply').addEventListener('click', () => applyBatchPatch());
   document.getElementById('app-health-btn').addEventListener('click', runAppHealth);
+  // 一键部署：先预演（/api/deploy/plan）→ 弹窗确认 → 携带 planHash 执行
+  document.getElementById('deploy-all')?.addEventListener('click', () => deployApps());
 
   // 维护：端口预检 + 巡检差异一键修复（按钮在 audit-result 内动态渲染，用委托）
   document.getElementById('port-precheck').addEventListener('click', runPortPrecheck);
@@ -634,9 +799,20 @@ function bindEvents() {
   document.querySelectorAll('input[name="existing-source"]').forEach((input) => {
     input.addEventListener('change', renderExistingRules);
   });
-  document.querySelectorAll('.segmented button').forEach((button) => {
+  // 现存规则来源分段（各自分组独立切换，避免与部署范围分段互相取消选中）
+  document.querySelectorAll('.existing-tools .segmented button').forEach((button) => {
     button.addEventListener('click', () => {
-      document.querySelectorAll('.segmented button').forEach((item) => {
+      document.querySelectorAll('.existing-tools .segmented button').forEach((item) => {
+        const active = item === button;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-checked', String(active));
+      });
+    });
+  });
+  // 部署范围分段（全部 / Lucky / ESA）
+  document.querySelectorAll('.deploy-parts button').forEach((button) => {
+    button.addEventListener('click', () => {
+      document.querySelectorAll('.deploy-parts button').forEach((item) => {
         const active = item === button;
         item.classList.toggle('active', active);
         item.setAttribute('aria-checked', String(active));
@@ -661,7 +837,22 @@ function bindEvents() {
   });
 }
 
+// PWA：仅在安全上下文（HTTPS / localhost）且浏览器支持时注册 Service Worker；
+// 失败只告警，不影响面板启动（局域网明文 HTTP 不注册）。
+function registerServiceWorker() {
+  if (typeof window !== 'undefined' && window.isSecureContext && 'serviceWorker' in navigator) {
+    try {
+      navigator.serviceWorker.register('/sw.js').catch((error) => {
+        console.warn('[EdgeLink] Service Worker 注册失败：', error);
+      });
+    } catch (error) {
+      console.warn('[EdgeLink] Service Worker 注册失败：', error);
+    }
+  }
+}
+
 async function mainInit() {
+  registerServiceWorker();
   bindEvents();
   bindDdnsDeleteHandler();
   initTheme();
@@ -672,6 +863,27 @@ async function mainInit() {
     dirty = false;
     refreshPanelTokenStatus();
   });
+  document.addEventListener('config-changed', loadPresets);
+  // 备份导入/快照恢复失败但本地已恢复：用服务端返回的 config 刷新页面状态，不丢恢复结果
+  document.addEventListener('config-restored', (event) => {
+    const config = event && event.detail && event.detail.config;
+    if (!config) return;
+    setConfig(config);
+    fillFormFromConfig(config);
+    setSaveState('已保存', true);
+    refreshSummary();
+  });
+  // 后台巡检单独保存成功后同步内存配置并清除未保存标记
+  document.addEventListener('scheduler-saved', (event) => {
+    const scheduler = event && event.detail && event.detail.scheduler;
+    if (scheduler && state.config) {
+      state.config.scheduler = scheduler;
+    }
+    dirty = false;
+    setSaveState('已保存', true);
+  });
+  // 通知渠道添加/删除等非输入控件操作通过自定义事件标记未保存
+  document.addEventListener('edgelink-dirty', markDirty);
   clearLogs();
   try {
     await loadConfig();
@@ -684,11 +896,18 @@ async function mainInit() {
   } catch (error) {
     appendLog('加载配置', 'error', error.message);
   }
+  await loadPresets();
   renderApps();
   refreshQuickStart();
   refreshSummary();
+  refreshAlerts();
   refreshDdns();
   initBasicAuth();
+  initNotifyUI();
+  initSchedulerUI();
+  initTokensUI();
+  initBackupUI();
+  initAlertsUI();
   renderBasicAuth(state.config);
   loadExistingRules();
   refreshIcons();
@@ -789,6 +1008,7 @@ function startAutoRefresh() {
     const route = (location.hash.replace(/^#\/?/, '') || 'overview').split('?')[0];
     if (route === 'overview') {
       refreshSummary();
+      refreshAlerts();
       refreshDdns();
       refreshStatus();
       refreshPerf();
@@ -829,21 +1049,12 @@ async function refreshPerf() {
       renderApps();
       refreshSummary();
     }
-    // 延迟历史只显示活跃应用的 cdn 折线（nas 不再探测，遗留 :nas 序列一律忽略）
-    const activeIds = new Set();
-    for (const r of health.results || []) {
-      const cdn = (r.checks || []).find((c) => c.label === 'cdn');
-      if (cdn && cdn.ok !== false && typeof cdn.latency === 'number') {
-        activeIds.add(r.id);
-      }
-    }
-    // 时间范围过滤 + 应用过滤
+    // 延迟历史展示所有有历史点的应用（包括当前失败的应用；失败样本由图表标红/断点标红），
+    // nas 不再探测，遗留 :nas 序列一律忽略
     const cutoff = Date.now() - perfRangeMs;
     const filteredSeries = {};
     for (const [key, points] of Object.entries(history.series || {})) {
       if (!key.endsWith(':cdn')) continue; // nas.* 序列不再展示
-      const appId = key.slice(0, key.lastIndexOf(':'));
-      if (!activeIds.has(appId)) continue;
       const recentPoints = (points || []).filter((p) => !p.t || p.t >= cutoff);
       if (recentPoints.length > 0) filteredSeries[key] = recentPoints;
     }

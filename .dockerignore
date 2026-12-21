@@ -22,3 +22,15 @@ test/
 docs/
 *.md
 !README.md
+demo
+demo/
+demo-server.js
+design-system
+design-system/
+audit
+audit/
+docs-ref.md
+snapshots
+snapshots/
+deploy.sh
+start.bat

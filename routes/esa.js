@@ -2,7 +2,14 @@
 const { ListRecordsRequest, UpdateRecordRequest } = require('@alicloud/esa20240910');
 const { ESA_RULE_PREFIX } = require('../lib/constants');
 const { readConfig, mergeConfig } = require('../lib/config');
-const { normalizeDomain, certificateCoversDomain } = require('../lib/normalize');
+const {
+  normalizeDomain,
+  certificateCoversDomain,
+  cdnDomainOf,
+  nasDomainOf,
+  frontHostsOf,
+  isCustomDomainManaged,
+} = require('../lib/normalize');
 const { luckyLogin, luckyRequest } = require('../lib/lucky');
 const {
   getEsaClient,
@@ -16,6 +23,20 @@ const { getLuckyDdnsTasks, hasNasDdnsRecords, parseSyncRecord } = require('../li
 const { enableEsaDomain, disableEsaDomain, deleteDdnsRecords } = require('../lib/deploy');
 const { pushServerLog } = require('../lib/logs');
 const { asyncHandler } = require('../utils/http');
+const { appendOperation, actorOf } = require('../lib/oplog');
+const { daysLeftOf } = require('../lib/certs');
+
+// 解析证书 notAfter（秒/毫秒时间戳或日期字符串）；无法解析返回 null（不阻断旧数据）
+function certNotAfterMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value.trim());
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
 
 function register(app) {
   app.post(
@@ -31,20 +52,46 @@ function register(app) {
       const records = await client.listRecords(new ListRecordsRequest({ siteId, pageSize: 500 }));
       const rec = (records.body?.records || []).find((r) => normalizeDomain(r.recordName) === domain);
       if (!rec) throw new Error('ESA 未找到该加速域名');
-      await client.updateRecord(
-        new UpdateRecordRequest({
-          siteId,
-          recordId: rec.recordId,
-          recordName: rec.recordName,
-          type: rec.recordType,
-          data: rec.data,
-          proxied,
-          hostPolicy: rec.hostPolicy,
-          sourceType: rec.recordSourceType,
-          ttl: rec.ttl,
-        }),
-      );
-      res.json({ ok: true, message: domain + (proxied ? ' 已开启加速' : ' 已关闭加速') });
+      const startedAt = Date.now();
+      const actor = actorOf(req);
+      const opTarget = { domain, value: proxied };
+      try {
+        await client.updateRecord(
+          new UpdateRecordRequest({
+            siteId,
+            recordId: rec.recordId,
+            recordName: rec.recordName,
+            type: rec.recordType,
+            data: rec.data,
+            proxied,
+            hostPolicy: rec.hostPolicy,
+            sourceType: rec.recordSourceType,
+            ttl: rec.ttl,
+          }),
+        );
+      } catch (error) {
+        appendOperation({
+          action: 'esa_domain_toggle',
+          target: opTarget,
+          status: 'failed',
+          durationMs: Date.now() - startedAt,
+          summary: error && error.message ? error.message : String(error),
+          steps: [],
+          actor,
+        });
+        throw error;
+      }
+      const message = domain + (proxied ? ' 已开启加速' : ' 已关闭加速');
+      appendOperation({
+        action: 'esa_domain_toggle',
+        target: opTarget,
+        status: 'ok',
+        durationMs: Date.now() - startedAt,
+        summary: message,
+        steps: [],
+        actor,
+      });
+      res.json({ ok: true, message });
     }),
   );
 
@@ -75,7 +122,7 @@ function register(app) {
         rootDomain,
         dns: { ok: false, message: '' },
         luckySsl: { ok: false, message: '' },
-        esaSsl: { ok: false, message: '' },
+        esaSsl: { ok: false, message: '', error: '' },
         ready: false,
       };
       if (!prefix || !rootDomain) {
@@ -118,23 +165,82 @@ function register(app) {
         result.luckySsl.message = `Lucky SSL 检查失败：${error.message}`;
       }
 
-      // ESA SSL：检查覆盖 *.cdn.{root}（或精确子域）的证书（仅检查，部署前要求用户手动在 ESA 控制台申请）
+      // ESA SSL：逐 host 检查覆盖证书（customDomain 应用用 frontHostsOf，缺省回退 *.cdn.{root}）
       const siteId = Number(config.esa.siteId);
       if (siteId) {
         try {
           const client = getEsaClient(config.esa);
-          const cdnKeyword = `*.cdn.${rootDomain}`;
-          const cdnExact = `${prefix}.cdn.${rootDomain}`;
+          const matchedApp =
+            (config.apps || []).find((a) => normalizeDomain(a.prefix) === prefix) || null;
+          const matchedHosts = matchedApp ? frontHostsOf(matchedApp, config) : [];
+          const cdnHosts = matchedHosts.length > 0 ? matchedHosts : [`${prefix}.cdn.${rootDomain}`];
+          const allCdnRoot = cdnHosts.every((host) => host.endsWith(`.cdn.${rootDomain}`));
+          const cdnKeyword = allCdnRoot ? `*.cdn.${rootDomain}` : '';
           const certs = await esaListCertificates(client, siteId, cdnKeyword);
-          const matched = certs.find((c) => {
-            if (!Array.isArray(c.sans)) return false;
-            return c.sans.some((s) => certificateCoversDomain(s, cdnExact));
-          });
-          if (matched) {
-            result.esaSsl.ok = true;
-            result.esaSsl.message = `${cdnExact} ESA 证书已就绪（含 SAN ${cdnKeyword}）`;
+          const nowMs = Date.now();
+          const missingHosts = [];
+          const expiredHosts = [];
+          const readyHosts = [];
+          const validCerts = [];
+          for (const cdnExact of cdnHosts) {
+            const covering = (Array.isArray(certs) ? certs : []).filter((c) => {
+              if (!Array.isArray(c.sans)) return false;
+              return c.sans.some((s) => certificateCoversDomain(s, cdnExact));
+            });
+            if (covering.length === 0) {
+              missingHosts.push(cdnExact);
+              continue;
+            }
+            const parsed = covering.map((cert) => ({ cert, ms: certNotAfterMs(cert.notAfter) }));
+            const allExpired = parsed.every((item) => item.ms != null && item.ms < nowMs);
+            if (allExpired) {
+              let latest = parsed[0];
+              for (const item of parsed) {
+                if (item.ms > latest.ms) latest = item;
+              }
+              expiredHosts.push({ host: cdnExact, notAfter: latest.cert.notAfter });
+              continue;
+            }
+            readyHosts.push(cdnExact);
+            for (const item of parsed) {
+              if (item.ms != null) validCerts.push({ host: cdnExact, cert: item.cert, ms: item.ms });
+            }
+          }
+          if (expiredHosts.length > 0) {
+            const expiredMsg =
+              `ESA 证书已过期：${expiredHosts.map((item) => `${item.host} 的覆盖证书 notAfter ${item.notAfter} 已过期`).join('、')}，` +
+              '请到 ESA 控制台续期或重新上传证书后再部署';
+            result.esaSsl.ok = false;
+            result.esaSsl.error = expiredMsg;
+            result.esaSsl.message = expiredMsg;
+          } else if (missingHosts.length > 0) {
+            const displayHosts = missingHosts.join('、');
+            const hint =
+              missingHosts.length === 1 && allCdnRoot
+                ? `需要 SAN ${cdnKeyword} 或精确域名`
+                : '需要覆盖对应域名的 SAN（如通配符或精确域名）';
+            result.esaSsl.message = `未找到覆盖 ${displayHosts} 的 ESA 证书（${hint}），请到 ESA 控制台申请后再部署`;
           } else {
-            result.esaSsl.message = `未找到覆盖 ${cdnExact} 的 ESA 证书（需要 SAN ${cdnKeyword} 或精确域名），请到 ESA 控制台申请后再部署`;
+            result.esaSsl.ok = true;
+            result.esaSsl.message =
+              cdnHosts.length === 1 && allCdnRoot
+                ? `${cdnHosts[0]} ESA 证书已就绪（含 SAN ${cdnKeyword}）`
+                : `${cdnHosts.join('、')} ESA 证书已就绪`;
+            if (validCerts.length > 0) {
+              let latestValid = validCerts[0];
+              for (const item of validCerts) {
+                if (item.ms > latestValid.ms) latestValid = item;
+              }
+              const daysLeft = daysLeftOf(latestValid.cert.notAfter, nowMs);
+              const rawWarn = Number(config.certs?.warnDays);
+              const warnDays = Number.isFinite(rawWarn) ? rawWarn : 30;
+              if (daysLeft != null && daysLeft <= warnDays) {
+                result.esaSsl.warning =
+                  cdnHosts.length > 1
+                    ? `ESA 证书 ${latestValid.host} 剩余 ${daysLeft} 天，请及时续期`
+                    : `ESA 证书剩余 ${daysLeft} 天，请及时续期`;
+              }
+            }
           }
         } catch (error) {
           result.esaSsl.message = `ESA 证书检查失败：${error.message}`;
@@ -178,7 +284,8 @@ function register(app) {
     '/api/esa/sites',
     asyncHandler(async (req, res) => {
       const current = readConfig();
-      const candidate = mergeConfig(current, req.body || {});
+      // 前端 api.loadSites(config) 发送 { config }，需优先解包候选配置
+      const candidate = mergeConfig(current, req.body?.config || req.body || {});
       const sites = await esaListSites(candidate.esa);
       res.json({ ok: true, sites });
     }),
@@ -193,12 +300,52 @@ function register(app) {
       if (!siteId) {
         throw new Error('请先选择 ESA 站点');
       }
-      const domain = normalizeDomain(req.body.domain);
-      const target = normalizeDomain(req.body.target);
+      const rootDomain = normalizeDomain(config.esa?.rootDomain || '');
+      const bodyPrefix = normalizeDomain(req.body.prefix);
+      const matchedApp = bodyPrefix
+        ? (config.apps || []).find((a) => normalizeDomain(a.prefix) === bodyPrefix) || null
+        : null;
+      // 显式 body.domain 优先（显式域名覆盖）；其次显式 body.customDomain；缺省按 prefix 匹配应用（customDomain 优先）
+      const bodyCustomDomain = normalizeDomain(req.body.customDomain);
+      let domain = normalizeDomain(req.body.domain);
+      if (!domain) {
+        if (bodyCustomDomain) {
+          domain = bodyCustomDomain;
+        } else if (matchedApp) {
+          domain = normalizeDomain(cdnDomainOf(matchedApp, config));
+        } else if (bodyPrefix && rootDomain) {
+          domain = `${bodyPrefix}.cdn.${rootDomain}`;
+        }
+      }
+      let target = normalizeDomain(req.body.target);
+      if (!target) {
+        if (matchedApp) {
+          target = normalizeDomain(nasDomainOf(matchedApp, config));
+        } else if (bodyPrefix && rootDomain) {
+          target = `${bodyPrefix}.nas.${rootDomain}`;
+        }
+      }
       if (!domain || !target) {
         throw new Error('缺少域名或回源目标');
       }
-      const result = await enableEsaDomain(config, domain, target, req.body.remark || '');
+      const startedAt = Date.now();
+      const actor = actorOf(req);
+      const opTarget = { domain };
+      let result;
+      try {
+        result = await enableEsaDomain(config, domain, target, req.body.remark || '');
+      } catch (error) {
+        appendOperation({
+          action: 'esa_enable_domain',
+          target: opTarget,
+          status: 'failed',
+          durationMs: Date.now() - startedAt,
+          summary: error && error.message ? error.message : String(error),
+          steps: [],
+          actor,
+        });
+        throw error;
+      }
       // 推送两条服务端日志：ESA 加速域名状态、Lucky DDNS CNAME 状态
       pushServerLog(
         'ESA 加速域名',
@@ -208,6 +355,8 @@ function register(app) {
       const ddns = result.ddns || {};
       if (ddns.error) {
         pushServerLog('Lucky DDNS CNAME', 'error', `${domain} Lucky DDNS CNAME 失败：${ddns.error}`);
+      } else if (ddns.warning) {
+        pushServerLog('Lucky DDNS CNAME', 'warn', `${domain} Lucky DDNS CNAME 跳过：${ddns.warning}`);
       } else if (ddns.added) {
         pushServerLog('Lucky DDNS CNAME', 'ok', `${domain} Lucky DDNS CNAME added -> ${result.cnameTarget}`);
       } else if (ddns.updated) {
@@ -215,6 +364,39 @@ function register(app) {
       } else {
         pushServerLog('Lucky DDNS CNAME', 'ok', `${domain} Lucky DDNS CNAME skipped（已存在且一致）`);
       }
+      const partial = !!(ddns.error || (result.nasAaaa && result.nasAaaa.error));
+      const steps = [
+        {
+          step: 'ESA 加速域名',
+          status: 'ok',
+          detail: result.esa?.existed
+            ? `${domain} ESA 加速域名已存在`
+            : `${domain} ESA 加速域名已创建 -> ${result.cnameTarget || ''}`,
+        },
+      ];
+      if (ddns.error) {
+        steps.push({ step: 'Lucky DDNS CNAME', status: 'error', detail: `${domain} Lucky DDNS CNAME 失败：${ddns.error}` });
+      } else if (ddns.warning) {
+        steps.push({ step: 'Lucky DDNS CNAME', status: 'warn', detail: `${domain} Lucky DDNS CNAME 跳过：${ddns.warning}` });
+      } else if (ddns.added) {
+        steps.push({ step: 'Lucky DDNS CNAME', status: 'ok', detail: `${domain} Lucky DDNS CNAME added -> ${result.cnameTarget}` });
+      } else if (ddns.updated) {
+        steps.push({ step: 'Lucky DDNS CNAME', status: 'ok', detail: `${domain} Lucky DDNS CNAME updated -> ${result.cnameTarget}` });
+      } else {
+        steps.push({ step: 'Lucky DDNS CNAME', status: 'ok', detail: `${domain} Lucky DDNS CNAME skipped（已存在且一致）` });
+      }
+      if (result.nasAaaa && result.nasAaaa.error) {
+        steps.push({ step: 'Lucky DDNS nas AAAA', status: 'warn', detail: `${domain} ${result.nasAaaa.error}` });
+      }
+      appendOperation({
+        action: 'esa_enable_domain',
+        target: opTarget,
+        status: partial ? 'partial' : 'ok',
+        durationMs: Date.now() - startedAt,
+        summary: `开启 ESA 域名 ${domain} -> ${target}`,
+        steps,
+        actor,
+      });
       res.json({ ok: true, ...result });
     }),
   );
@@ -331,11 +513,40 @@ function register(app) {
           message: 'dryRun 模式：以下变更将发生；不带 dryRun=1 才会真正执行',
         });
       }
-      const request = new UpdateRecordRequest(allowed);
-      await client.updateRecord(request);
-      // 重新拉取确认
-      const refreshed = await esaListDomains(client, siteId);
-      const afterPut = refreshed.find((r) => Number(r.id) === recordId) || current;
+      const startedAt = Date.now();
+      const actor = actorOf(req);
+      const opTarget = { recordId, domain: current.name || '' };
+      const editableFields = ['value', 'hostPolicy', 'proxied', 'ttl', 'sourceType', 'bizName', 'comment'];
+      const changedFields = Object.keys(body).filter((k) => editableFields.includes(k));
+      let afterPut;
+      try {
+        const request = new UpdateRecordRequest(allowed);
+        await client.updateRecord(request);
+        // 重新拉取确认
+        const refreshed = await esaListDomains(client, siteId);
+        afterPut = refreshed.find((r) => Number(r.id) === recordId) || current;
+      } catch (error) {
+        appendOperation({
+          action: 'esa_record_update',
+          target: opTarget,
+          status: 'failed',
+          durationMs: Date.now() - startedAt,
+          summary: error && error.message ? error.message : String(error),
+          steps: [],
+          actor,
+        });
+        throw error;
+      }
+      const changeText = changedFields.length > 0 ? changedFields.join(',') : '无字段变更';
+      appendOperation({
+        action: 'esa_record_update',
+        target: opTarget,
+        status: 'ok',
+        durationMs: Date.now() - startedAt,
+        summary: `编辑 ESA 记录 ${current.name || recordId}（${changeText}）`,
+        steps: [],
+        actor,
+      });
       res.json({
         ok: true,
         before,
@@ -394,12 +605,30 @@ function register(app) {
       let ddnsRoot = '';
       let ddnsTargets = [];
       if (current.name) {
-        const m = current.name.match(/^(.+)\.cdn\.(.+)$/);
-        if (m) {
-          ddnsRoot = normalizeDomain(m[2]);
-          plan.ddnsSub = `${m[1]}.cdn`;
-        } else {
+        const currentName = normalizeDomain(current.name);
+        const rootDomain = normalizeDomain(config.esa?.rootDomain || '');
+        const matchedApp =
+          (config.apps || []).find((a) => normalizeDomain(cdnDomainOf(a, config)) === currentName) || null;
+        const customRaw = matchedApp ? String(matchedApp.customDomain || '').trim() : '';
+        if (customRaw && isCustomDomainManaged(matchedApp, config)) {
+          // 根域内 customDomain：CNAME 子域为相对根域部分
+          ddnsRoot = rootDomain;
+          const custom = normalizeDomain(customRaw);
+          plan.ddnsSub =
+            rootDomain && custom !== rootDomain && custom.endsWith(`.${rootDomain}`)
+              ? custom.slice(0, -(rootDomain.length + 1))
+              : null;
+        } else if (customRaw) {
+          // 域外 customDomain：不在根域 DNS 任务内，无 CNAME 子域可清理
           plan.ddnsSub = null;
+        } else {
+          const m = current.name.match(/^(.+)\.cdn\.(.+)$/);
+          if (m) {
+            ddnsRoot = normalizeDomain(m[2]);
+            plan.ddnsSub = `${m[1]}.cdn`;
+          } else {
+            plan.ddnsSub = null;
+          }
         }
       }
       if (purgeDdns && ddnsRoot && plan.ddnsSub) {
@@ -415,7 +644,24 @@ function register(app) {
         });
       }
 
+      const startedAt = Date.now();
+      const actor = actorOf(req);
+      const opTarget = { recordId, domain: current.name || '', purgeDdns };
       const logs = [];
+      let recorded = false;
+      const recordEsaDelete = (status, summary) => {
+        if (recorded) return;
+        recorded = true;
+        appendOperation({
+          action: 'esa_record_delete',
+          target: opTarget,
+          status,
+          durationMs: Date.now() - startedAt,
+          summary,
+          steps: logs,
+          actor,
+        });
+      };
       // 先清理 DDNS，再删除 ESA：DDNS 失败则中止并保留 ESA 记录，
       // 原 recordId 仍可查得 → 同一请求重试即可补齐；ESA 删除失败同理可重试。
       let ddnsRemoved = 0;
@@ -438,6 +684,7 @@ function register(app) {
             detail: ddnsResult.count ? `已删除 ${ddnsTargets[0].sub} CNAME` : `未找到 ${ddnsTargets[0].sub} 记录`,
           });
         } catch (error) {
+          recordEsaDelete('failed', `DDNS 清理失败，ESA 记录已保留（可重试）: ${error.message}`);
           return res.json({
             ok: false,
             deleted: false,
@@ -466,20 +713,27 @@ function register(app) {
 
       for (const item of logs) pushServerLog(item.step, item.status, item.detail);
       const failed = logs.some((l) => l.status === 'error');
+      const hasOk = logs.some((l) => l.status === 'ok');
+      const failedText = failed
+        ? `部分失败：${logs.filter((l) => l.status === 'error').map((l) => `${l.step}: ${l.detail}`).join('；')}`
+        : undefined;
+      const message = failed
+        ? failedText
+        : esaDeleted
+          ? `已删除 ${current.name}${ddnsRemoved ? '（含 DDNS CNAME）' : ''}`
+          : `未删除 ${current.name}（${(logs[0] || {}).detail || '未知原因'}）`;
+      recordEsaDelete(
+        failed ? (hasOk ? 'partial' : 'failed') : 'ok',
+        `删除 ESA 记录 ${current.name}（purgeDdns=${purgeDdns ? '1' : '0'}，ddnsRemoved=${ddnsRemoved}）${failed ? '：部分失败' : ''}`,
+      );
       res.json({
         ok: !failed,
         deleted: esaDeleted,
         purgeDdns,
         ddnsRemoved,
         logs,
-        error: failed
-          ? `部分失败：${logs.filter((l) => l.status === 'error').map((l) => `${l.step}: ${l.detail}`).join('；')}`
-          : undefined,
-        message: failed
-          ? `部分失败：${logs.filter((l) => l.status === 'error').map((l) => `${l.step}: ${l.detail}`).join('；')}`
-          : esaDeleted
-            ? `已删除 ${current.name}${ddnsRemoved ? '（含 DDNS CNAME）' : ''}`
-            : `未删除 ${current.name}（${(logs[0] || {}).detail || '未知原因'}）`,
+        error: failedText,
+        message,
       });
     }),
   );

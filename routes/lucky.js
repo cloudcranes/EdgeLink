@@ -3,6 +3,7 @@ const { readConfig, mergeConfig } = require('../lib/config');
 const { luckyLogin, luckyRequest, getLuckyRules, isManagedProxyKey } = require('../lib/lucky');
 const { parseSyncRecord } = require('../lib/ddns');
 const { asyncHandler } = require('../utils/http');
+const { appendOperation, actorOf } = require('../lib/oplog');
 
 function register(app) {
   app.get(
@@ -68,6 +69,24 @@ function register(app) {
       );
       if (!rule) throw new Error('未找到该子规则');
       const proxy = rule.ProxyList.find((p) => p.Key === proxyKey);
+      const startedAt = Date.now();
+      const actor = actorOf(req);
+      const opTarget = { proxyKey };
+      let recorded = false;
+      const toggleSummary = `切换 Lucky 子规则 ${proxyKey}（field=${field}，value=${value}）`;
+      const recordToggle = (status, summary) => {
+        if (recorded) return;
+        recorded = true;
+        appendOperation({
+          action: 'lucky_proxy_toggle',
+          target: opTarget,
+          status,
+          durationMs: Date.now() - startedAt,
+          summary,
+          steps: [],
+          actor,
+        });
+      };
       if (field === 'luckyEnabled') {
         proxy.Enable = value;
       } else {
@@ -92,23 +111,30 @@ function register(app) {
         if (proxy.EnableAccessLog === undefined) proxy.EnableAccessLog = true;
       }
       try {
-        // Lucky 的 PUT /api/webservice/rule/{ruleKey} 期望整个主规则对象（含 RuleKey/DefaultProxy/ProxyList），
-        // 不能只 PUT 单个子规则 proxy，否则 Lucky 返回 500。
-        await luckyRequest(baseUrl, token, 'PUT', '/api/webservice/rule/' + rule.RuleKey, rule);
-      } catch (error) {
-        // 部分 Lucky 版本对未知字段严格返回 500，但实际已落盘——回读校验
-        const refreshed = await luckyRequest(baseUrl, token, 'GET', '/api/webservice/rules');
-        const recheck = (refreshed.ruleList || refreshed.list || []).flatMap((r) => r.ProxyList || []).find((p) => p.Key === proxyKey);
-        const gotValue = field === 'luckyEnabled' ? recheck?.Enable : recheck?.WebAuth === true;
-        const wantValue = field === 'luckyEnabled' ? value : value;
-        if (gotValue === wantValue) {
-          // 已落盘，500 是 Lucky 对 PUT 中未知字段的抱怨；放行
-          res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') + '（Lucky 忽略部分字段警告，已生效）' });
-          return;
+        try {
+          // Lucky 的 PUT /api/webservice/rule/{ruleKey} 期望整个主规则对象（含 RuleKey/DefaultProxy/ProxyList），
+          // 不能只 PUT 单个子规则 proxy，否则 Lucky 返回 500。
+          await luckyRequest(baseUrl, token, 'PUT', '/api/webservice/rule/' + rule.RuleKey, rule);
+        } catch (error) {
+          // 部分 Lucky 版本对未知字段严格返回 500，但实际已落盘——回读校验
+          const refreshed = await luckyRequest(baseUrl, token, 'GET', '/api/webservice/rules');
+          const recheck = (refreshed.ruleList || refreshed.list || []).flatMap((r) => r.ProxyList || []).find((p) => p.Key === proxyKey);
+          const gotValue = field === 'luckyEnabled' ? recheck?.Enable : recheck?.WebAuth === true;
+          const wantValue = field === 'luckyEnabled' ? value : value;
+          if (gotValue === wantValue) {
+            // 已落盘，500 是 Lucky 对 PUT 中未知字段的抱怨；放行
+            recordToggle('ok', `${toggleSummary}（Lucky 忽略部分字段警告，已生效）`);
+            res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') + '（Lucky 忽略部分字段警告，已生效）' });
+            return;
+          }
+          throw error;
         }
+        recordToggle('ok', toggleSummary);
+        res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') });
+      } catch (error) {
+        recordToggle('failed', error && error.message ? error.message : String(error));
         throw error;
       }
-      res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') });
     }),
   );
 
@@ -195,7 +221,8 @@ function register(app) {
     '/api/lucky/test',
     asyncHandler(async (req, res) => {
       const current = readConfig();
-      const candidate = mergeConfig(current, req.body || {});
+      // 前端 api.testLucky(config) 发送 { config }，需优先解包候选配置
+      const candidate = mergeConfig(current, req.body?.config || req.body || {});
       await luckyLogin(candidate);
       res.json({ ok: true });
     }),

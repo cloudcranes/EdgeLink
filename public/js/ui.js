@@ -59,16 +59,29 @@ export function setSaveState(text, saved = false) {
 
 let bannerTimer = null;
 
-export function showBanner(message, type = 'ok') {
+export function showBanner(message, type = 'ok', opts = {}) {
   const banner = document.getElementById('deploy-result');
+  if (!banner) return;
   banner.textContent = '';
   banner.className = `result-banner ${type}`;
   banner.hidden = false;
   const span = document.createElement('span');
   span.textContent = message;
   banner.appendChild(span);
-  // 错误态不自动消失，提供手动关闭；成功态 6 秒后消失
-  if (type === 'err') {
+  // 可选复制按钮（如新生成的面板口令）
+  if (opts.copy) {
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'banner-copy';
+    copyBtn.textContent = '复制';
+    copyBtn.addEventListener('click', async () => {
+      const ok = await copyText(String(opts.copy));
+      showToast(ok ? '已复制' : '复制失败', ok ? 'ok' : 'err');
+    });
+    banner.appendChild(copyBtn);
+  }
+  // 错误态与 persistent 横幅不自动消失，提供手动关闭；成功态 6 秒后消失
+  if (type === 'err' || opts.persistent) {
     if (!banner.querySelector('.banner-close')) {
       const close = document.createElement('button');
       close.type = 'button';
@@ -82,6 +95,7 @@ export function showBanner(message, type = 'ok') {
       window.lucide?.createIcons();
     }
     window.clearTimeout(bannerTimer);
+    bannerTimer = null;
   } else {
     window.clearTimeout(bannerTimer);
     bannerTimer = window.setTimeout(() => {
@@ -164,27 +178,60 @@ export function showToast(message, type = 'ok', opts = {}) {
 
 /* ---------- 自定义确认弹窗（替换 window.confirm） ---------- */
 
-let confirmState = null; // { resolve, ok, cancel }
+let confirmState = null; // { finish } 当前活动弹窗的结束函数
 
 function getConfirmModal() {
   return document.getElementById('confirm-modal');
 }
 
-export function confirmDialog({ title = '确认操作', message = '', okLabel = '确定', cancelLabel = '取消', danger = false } = {}) {
+// 覆盖前先完整结束并清理上一个未决弹窗（避免遗留 keydown 监听或输入框）
+function supersedeDialog(value) {
+  if (!confirmState) return;
+  const prev = confirmState;
+  confirmState = null;
+  try {
+    prev.finish(value);
+  } catch {
+    // 旧弹窗清理失败不应阻断新弹窗
+  }
+}
+
+// checkbox 可选：{ label, checked }
+// - 不传 checkbox：保持旧语义，resolve true / false / null；
+// - 传 checkbox：resolve { confirmed: true|false|null, checked: boolean }，便于调用方读取勾选状态。
+export function confirmDialog({ title = '确认操作', message = '', okLabel = '确定', cancelLabel = '取消', danger = false, checkbox = null } = {}) {
   const modal = getConfirmModal();
   if (!modal) {
     // 容器缺失（异常场景）：降级到原生 confirm，保证功能不中断
-    return Promise.resolve(window.confirm(message || title));
+    const confirmed = window.confirm(message || title);
+    if (checkbox) {
+      return Promise.resolve({ confirmed, checked: checkbox.checked === true });
+    }
+    return Promise.resolve(confirmed);
   }
-  // 关闭上一个未决弹窗
-  if (confirmState) {
-    confirmState.resolve(false);
-    confirmState = null;
-  }
+  // 关闭上一个未决弹窗（旧 confirm 取消 = false；旧 prompt 取消 = null）
+  supersedeDialog(false);
   document.getElementById('confirm-title').innerHTML = `<i data-lucide="${danger ? 'triangle-alert' : 'help-circle'}"></i>${escapeHtml(title)}`;
-  document.getElementById('confirm-body').textContent = message;
+  const body = document.getElementById('confirm-body');
+  body.textContent = message;
+  // 可选勾选项（如恢复快照后重新同步）：未传入 checkbox 时不渲染任何额外节点
+  let checkboxRow = null;
+  let checkboxInput = null;
+  if (checkbox) {
+    checkboxRow = document.createElement('label');
+    checkboxRow.className = 'confirm-checkbox';
+    checkboxInput = document.createElement('input');
+    checkboxInput.type = 'checkbox';
+    checkboxInput.checked = checkbox.checked === true;
+    const checkboxText = document.createElement('span');
+    checkboxText.textContent = checkbox.label || '';
+    checkboxRow.appendChild(checkboxInput);
+    checkboxRow.appendChild(checkboxText);
+    body.appendChild(checkboxRow);
+  }
   const okBtn = modal.querySelector('[data-confirm-ok]');
   const cancelBtn = modal.querySelector('[data-confirm-cancel]');
+  const closeBtn = modal.querySelector('[data-confirm-close]');
   okBtn.innerHTML = `<i data-lucide="${danger ? 'trash-2' : 'check'}"></i><span>${escapeHtml(okLabel)}</span>`;
   cancelBtn.textContent = cancelLabel;
   okBtn.classList.toggle('btn-danger', danger);
@@ -192,31 +239,43 @@ export function confirmDialog({ title = '确认操作', message = '', okLabel = 
   modal.classList.remove('hidden');
 
   return new Promise((resolve) => {
-    const cleanup = () => {
+    let settled = false;
+    function cleanup() {
       okBtn.onclick = null;
       cancelBtn.onclick = null;
-      modal.querySelector('[data-confirm-close]').onclick = null;
+      closeBtn.onclick = null;
       modal.onclick = null;
       document.removeEventListener('keydown', onKey);
-      confirmState = null;
-    };
-    const finish = (value) => {
+      if (confirmState && confirmState.finish === finish) confirmState = null;
+      if (checkboxRow) {
+        checkboxRow.remove();
+      }
+    }
+    function finish(value) {
+      if (settled) return;
+      settled = true;
+      const checked = checkboxInput ? checkboxInput.checked === true : false;
       modal.classList.add('hidden');
       cleanup();
-      resolve(value);
-    };
-    const onKey = (event) => {
-      if (event.key === 'Escape') finish(false);
+      if (checkbox) {
+        resolve({ confirmed: value, checked });
+      } else {
+        resolve(value);
+      }
+    }
+    function onKey(event) {
+      if (event.key === 'Escape') finish(null);
       if (event.key === 'Enter') finish(true);
-    };
+    }
+    // 语义：确认按钮 → true；显式取消按钮 → false；关闭按钮/Esc/点遮罩 → null（一律视为中止）
     okBtn.onclick = () => finish(true);
     cancelBtn.onclick = () => finish(false);
-    modal.querySelector('[data-confirm-close]').onclick = () => finish(false);
+    closeBtn.onclick = () => finish(null);
     modal.onclick = (event) => {
-      if (event.target === modal) finish(false);
+      if (event.target === modal) finish(null);
     };
     document.addEventListener('keydown', onKey);
-    confirmState = { resolve };
+    confirmState = { finish };
     okBtn.focus();
     window.lucide?.createIcons();
   });
@@ -229,10 +288,7 @@ export function promptDialog({ title = '输入', message = '', placeholder = '',
   if (!modal) {
     return Promise.resolve(window.prompt(message || title, initial));
   }
-  if (confirmState) {
-    confirmState.resolve(null);
-    confirmState = null;
-  }
+  supersedeDialog(false);
   document.getElementById('confirm-title').innerHTML = `<i data-lucide="key-round"></i>${escapeHtml(title)}`;
   const body = document.getElementById('confirm-body');
   body.textContent = message;
@@ -245,6 +301,7 @@ export function promptDialog({ title = '输入', message = '', placeholder = '',
   body.appendChild(input);
   const okBtn = modal.querySelector('[data-confirm-ok]');
   const cancelBtn = modal.querySelector('[data-confirm-cancel]');
+  const closeBtn = modal.querySelector('[data-confirm-close]');
   okBtn.innerHTML = `<i data-lucide="check"></i><span>${escapeHtml(okLabel)}</span>`;
   cancelBtn.textContent = cancelLabel;
   okBtn.classList.remove('btn-danger');
@@ -252,32 +309,35 @@ export function promptDialog({ title = '输入', message = '', placeholder = '',
   modal.classList.remove('hidden');
 
   return new Promise((resolve) => {
-    const cleanup = () => {
+    let settled = false;
+    function cleanup() {
       okBtn.onclick = null;
       cancelBtn.onclick = null;
-      modal.querySelector('[data-confirm-close]').onclick = null;
+      closeBtn.onclick = null;
       modal.onclick = null;
       document.removeEventListener('keydown', onKey);
-      confirmState = null;
+      if (confirmState && confirmState.finish === finish) confirmState = null;
       input.remove();
-    };
-    const finish = (value) => {
+    }
+    function finish(value) {
+      if (settled) return;
+      settled = true;
       modal.classList.add('hidden');
       cleanup();
       resolve(value);
-    };
-    const onKey = (event) => {
+    }
+    function onKey(event) {
       if (event.key === 'Escape') finish(null);
       if (event.key === 'Enter') finish(input.value.trim());
-    };
+    }
     okBtn.onclick = () => finish(input.value.trim());
     cancelBtn.onclick = () => finish(null);
-    modal.querySelector('[data-confirm-close]').onclick = () => finish(null);
+    closeBtn.onclick = () => finish(null);
     modal.onclick = (event) => {
       if (event.target === modal) finish(null);
     };
     document.addEventListener('keydown', onKey);
-    confirmState = { resolve };
+    confirmState = { finish };
     input.focus();
     input.select();
     window.lucide?.createIcons();

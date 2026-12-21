@@ -1,7 +1,6 @@
 // 端口冲突预检：列出 Lucky 规则中重复监听端口 + 网关端口占用
-const { GATEWAY_RULE_NAME } = require('../lib/constants');
 const { readConfig } = require('../lib/config');
-const { getLuckyRules } = require('../lib/lucky');
+const { getLuckyRules, findGatewayRule } = require('../lib/lucky');
 const { asyncHandler } = require('../utils/http');
 
 function register(app) {
@@ -20,13 +19,9 @@ function register(app) {
         .filter(([, names]) => names.length > 1)
         .map(([key, names]) => ({ listen: key, rules: [...new Set(names)] }));
       const gatewayPort = Number(config.gateway.listenPort) || 8443;
+      const gatewayRule = findGatewayRule(rules, config);
       const gatewayClash = (rules || [])
-        .filter(
-          (r) =>
-            Number(r.ListenPort) === gatewayPort &&
-            r.RuleName !== GATEWAY_RULE_NAME &&
-            !(config.gateway.ruleKey && r.RuleKey === config.gateway.ruleKey),
-        )
+        .filter((r) => r !== gatewayRule && Number(r.ListenPort) === gatewayPort)
         .map((r) => r.RuleName || '未命名');
       res.json({ ok: true, conflicts, gatewayClash, gatewayPort });
     }),

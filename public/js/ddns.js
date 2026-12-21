@@ -101,6 +101,7 @@ function renderTaskCard(task) {
 
 async function handleDdnsRecordDelete(btn) {
   const recordKey = btn.dataset.recordKey;
+  const taskKey = btn.dataset.taskKey || '';
   const subDomain = btn.dataset.subDomain;
   const domainName = btn.dataset.domainName;
   const type = btn.dataset.type;
@@ -112,7 +113,7 @@ async function handleDdnsRecordDelete(btn) {
   // 第一步：dryRun 预览（后端 record-delete 支持 ?dryRun=1 返回将移除的记录数 + 详情，不写盘）
   let preview;
   try {
-    preview = await api.recordDeleteDdns(recordKey, { dryRun: true });
+    preview = await api.recordDeleteDdns(recordKey, { dryRun: true, taskKey });
   } catch (error) {
     appendLog('DDNS 记录删除', 'error', error.message, { 记录: fqdn });
     showToast(`预览失败：${error.message}`, 'err');
@@ -142,7 +143,7 @@ async function handleDdnsRecordDelete(btn) {
   }
   // 第二步：真删
   try {
-    const result = await api.recordDeleteDdns(recordKey);
+    const result = await api.recordDeleteDdns(recordKey, { taskKey });
     appendLog('DDNS 记录删除', 'ok', `已移除 ${result.removed || 0} 条`, { 记录: fqdn });
     showToast(`已移除 ${result.removed || 0} 条 DDNS 记录`, 'ok');
     refreshDdns();

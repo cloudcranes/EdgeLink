@@ -4,7 +4,19 @@ const { luckyLogin, luckyRequest } = require('../lib/lucky');
 const { getLuckyDdnsTasks, createNasDdnsTask, addDdnsRecord } = require('../lib/ddns');
 const { alidnsListRecords, alidnsDeleteRecord } = require('../lib/alidns');
 const { pushServerLog } = require('../lib/logs');
+const notify = require('../lib/notify');
 const { asyncHandler } = require('../utils/http');
+const { appendOperation, actorOf } = require('../lib/oplog');
+
+// DDNS 写入失败通知：通知模块内部串行队列永不 reject，这里再隔离异常避免影响主流程
+function safeNotify(event, payload) {
+  try {
+    const promise = notify.emit(event, payload);
+    if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+  } catch {
+    // 通知失败不得阻断 DDNS 操作
+  }
+}
 
 // 取一个 task 的明细 records（含 SyncRecordData.content）
 async function getTaskDetailRecords(config, taskKey) {
@@ -85,9 +97,15 @@ function register(app) {
     '/api/lucky/ddns/nas-task',
     asyncHandler(async (req, res) => {
       const config = readConfig();
-      const rootDomain = String(req.body?.rootDomain || config.esa?.rootDomain || '').trim().toLowerCase();
+      const configuredRoot = String(config.esa?.rootDomain || '').trim().toLowerCase();
+      const rootDomain = String(req.body?.rootDomain || configuredRoot || '').trim().toLowerCase();
       if (!rootDomain) {
         throw new Error('缺少站点根域');
+      }
+      if (configuredRoot && rootDomain !== configuredRoot) {
+        const error = new Error(`rootDomain 仅允许配置的根域: ${configuredRoot}`);
+        error.status = 400;
+        throw error;
       }
       const result = await createNasDdnsTask(config, rootDomain);
       res.json({ ok: true, created: result.created, manual: !!result.manual, message: result.message });
@@ -104,9 +122,14 @@ function register(app) {
       const config = readConfig();
       const recordKey = String(req.body?.recordKey || '').trim();
       if (!recordKey) throw new Error('缺少 recordKey（必须精确指定一条记录，禁止按 subDomain 批量删除）');
+      const taskKey = String(req.body?.taskKey || '').trim();
       const dryRun = String(req.query.dryRun || '') === '1' || req.body?.dryRun === true;
       const tasks = await getLuckyDdnsTasks(config);
-      const target = tasks.find((t) => ((t.DNS || {}).Name || '') === 'alidns') || tasks[0];
+      // 优先按 taskKey 精确定位目标任务；未提供或找不到时回退旧逻辑（首个 alidns 任务或 tasks[0]）
+      const target =
+        (taskKey && tasks.find((t) => String(t.TaskKey) === taskKey)) ||
+        tasks.find((t) => ((t.DNS || {}).Name || '') === 'alidns') ||
+        tasks[0];
       if (!target) throw new Error('未找到 DDNS 任务');
       const { baseUrl, token } = await luckyLogin(config);
       const detail = await luckyRequest(baseUrl, token, 'GET', `/api/ddns/task/${target.TaskKey}`);
@@ -127,9 +150,43 @@ function register(app) {
       if (dryRun) {
         return res.json({ ok: true, dryRun: true, willRemove: matchedView.length, records: matchedView, taskKey: target.TaskKey });
       }
+      const startedAt = Date.now();
+      const actor = actorOf(req);
+      const opTarget = { recordKey, taskKey: target.TaskKey || '' };
       task.Records = (task.Records || []).filter((r) => r.Key !== recordKey);
-      await luckyRequest(baseUrl, token, 'PUT', `/api/ddns?key=${target.TaskKey}`, task);
-      res.json({ ok: true, removed: before - task.Records.length, records: matchedView, taskKey: target.TaskKey });
+      const removedCount = before - task.Records.length;
+      try {
+        await luckyRequest(baseUrl, token, 'PUT', `/api/ddns?key=${target.TaskKey}`, task);
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        safeNotify('ddns_error', {
+          title: `DDNS 记录删除失败：${recordKey}`,
+          message: `Lucky DDNS 记录 ${recordKey} 删除失败：${message}`,
+          target: recordKey,
+          level: 'error',
+          key: `ddns_error:record:${recordKey}`,
+        });
+        appendOperation({
+          action: 'ddns_record_delete',
+          target: opTarget,
+          status: 'failed',
+          durationMs: Date.now() - startedAt,
+          summary: message,
+          steps: [],
+          actor,
+        });
+        throw error;
+      }
+      appendOperation({
+        action: 'ddns_record_delete',
+        target: opTarget,
+        status: 'ok',
+        durationMs: Date.now() - startedAt,
+        summary: `删除 DDNS 记录 ${recordKey}（${removedCount} 条）`,
+        steps: [],
+        actor,
+      });
+      res.json({ ok: true, removed: removedCount, records: matchedView, taskKey: target.TaskKey });
     }),
   );
 
@@ -159,16 +216,18 @@ function register(app) {
       // 拉取 alidns 全部记录
       let all;
       try {
-        all = await alidnsListRecords(config, domainName);
+        // 传入 getDdnsTasks：优先使用 Lucky DDNS 任务里的 alidns 凭据，缺失时再回退 ESA AccessKey
+        all = await alidnsListRecords(config, domainName, { getDdnsTasks: getLuckyDdnsTasks });
       } catch (error) {
         return res.json({ ok: false, error: `alidns 查询失败：${error.message}`, dryRun });
       }
 
       // 筛选待删：显式列表 或 rrPrefix 前缀匹配
+      // 安全：不信任客户端传入的 recordId，显式列表只保留 rr/type/value 作为筛选条件；
+      // recordId 必须来自本次 alidnsListRecords 返回的服务端记录（防越权删除任意解析记录）。
       let targets = [];
       if (explicit) {
         targets = explicit.map((r) => ({
-          recordId: String(r.recordId || ''),
           RR: String(r.rr || '').toLowerCase(),
           type: String(r.type || '').toUpperCase(),
           value: String(r.value || ''),
@@ -182,13 +241,22 @@ function register(app) {
         throw new Error('需提供 records 列表或 rrPrefix');
       }
 
-      // 从 alidns 现有记录中找 recordId（显式列表可能没给 recordId）
-      for (const t of targets) {
-        if (t.recordId) continue;
-        const found = all.find((r) => r.RR === t.RR && r.type === t.type && (!t.value || r.value === t.value));
-        if (found) {
-          t.recordId = String(found.recordId);
-          t.matched = true;
+      // 统一在服务端记录中按 RR/type/value 精确匹配并回填服务端 recordId（忽略客户端 recordId）
+      if (explicit) {
+        for (const t of targets) {
+          const found = all.find(
+            (r) =>
+              String(r.RR || '').toLowerCase() === t.RR &&
+              String(r.type || '').toUpperCase() === t.type &&
+              (!t.value || String(r.value) === t.value),
+          );
+          if (found) {
+            t.recordId = String(found.recordId);
+            t.RR = String(found.RR || '').toLowerCase();
+            t.type = String(found.type || '').toUpperCase();
+            t.value = found.value == null ? '' : String(found.value);
+            t.matched = true;
+          }
         }
       }
       const withId = targets.filter((t) => t.recordId);
@@ -205,11 +273,13 @@ function register(app) {
         });
       }
 
+      const startedAt = Date.now();
+      const actor = actorOf(req);
       const deleted = [];
       const errors = [];
       for (const t of withId) {
         try {
-          await alidnsDeleteRecord(config, t.recordId);
+          await alidnsDeleteRecord(config, t.recordId, { getDdnsTasks: getLuckyDdnsTasks });
           deleted.push({ recordId: t.recordId, rr: t.RR, type: t.type, value: t.value });
         } catch (error) {
           errors.push({ rr: t.RR, type: t.type, error: error.message });
@@ -221,6 +291,40 @@ function register(app) {
       for (const item of errors) {
         pushServerLog('清理解析残留', 'error', `${item.rr}.${domainName} (${item.type})：${item.error}`);
       }
+      if (errors.length > 0) {
+        safeNotify('ddns_error', {
+          title: `清理解析残留失败：${domainName}`,
+          message: `清理 ${domainName} 解析残留失败 ${errors.length} 条：${errors
+            .slice(0, 3)
+            .map((item) => `${item.rr} (${item.type}) ${item.error}`)
+            .join('；')}`,
+          target: domainName,
+          level: 'error',
+          key: `ddns_error:cleanup:${domainName}`,
+        });
+      }
+      const steps = [
+        ...deleted.map((item) => ({
+          step: '清理解析残留',
+          status: 'ok',
+          detail: `已删除 ${item.rr}.${domainName} (${item.type})`,
+        })),
+        ...errors.map((item) => ({
+          step: '清理解析残留',
+          status: 'error',
+          detail: `${item.rr}.${domainName} (${item.type})：${item.error}`,
+        })),
+      ];
+      const cleanupStatus = errors.length === 0 ? 'ok' : deleted.length > 0 ? 'partial' : 'failed';
+      appendOperation({
+        action: 'ddns_cleanup_residue',
+        target: { domainName },
+        status: cleanupStatus,
+        durationMs: Date.now() - startedAt,
+        summary: `清理 ${domainName} 解析残留：deleted=${deleted.length}，notFound=${notFound.length}，errors=${errors.length}`,
+        steps,
+        actor,
+      });
       res.json({
         ok: true,
         domainName,
@@ -239,9 +343,10 @@ function register(app) {
     '/api/lucky/ddns/txt',
     asyncHandler(async (req, res) => {
       const config = readConfig();
+      const configuredRoot = String(config.esa?.rootDomain || '').trim().toLowerCase();
       const subDomain = String(req.body?.subDomain || '').trim().toLowerCase();
       const content = String(req.body?.content || '');
-      const siteRoot = String(req.body?.siteRoot || config.esa?.rootDomain || '').trim().toLowerCase();
+      const siteRoot = String(req.body?.siteRoot || configuredRoot || '').trim().toLowerCase();
       const remark = String(req.body?.remark || `面板写入 ${new Date().toISOString().slice(0, 10)}`);
       if (!/^[a-z0-9_.*-]*$/.test(subDomain)) {
         throw new Error(`subDomain 含非法字符: ${subDomain}`);
@@ -252,7 +357,25 @@ function register(app) {
       if (!siteRoot) {
         throw new Error('缺少站点根域（siteRoot）');
       }
-      const result = await addDdnsRecord(config, subDomain, 'TXT', 'TXTContent', content, siteRoot, remark);
+      if (configuredRoot && siteRoot !== configuredRoot) {
+        const error = new Error(`siteRoot 仅允许配置的根域: ${configuredRoot}`);
+        error.status = 400;
+        throw error;
+      }
+      let result;
+      try {
+        result = await addDdnsRecord(config, subDomain, 'TXT', 'TXTContent', content, siteRoot, remark);
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        safeNotify('ddns_error', {
+          title: `DDNS TXT 写入失败：${subDomain}.${siteRoot}`,
+          message: `Lucky DDNS TXT ${subDomain}.${siteRoot} 写入失败：${message}`,
+          target: subDomain,
+          level: 'error',
+          key: `ddns_error:txt:${subDomain}`,
+        });
+        throw error;
+      }
       res.json({ ok: true, ...result });
     }),
   );

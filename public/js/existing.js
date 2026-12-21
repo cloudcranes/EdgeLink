@@ -304,16 +304,21 @@ export async function deleteEsaRecord(recordId, domain) {
       return;
     }
     const plan = dry.willRemove || {};
-    // 2) 询问是否连带删除 DDNS CNAME
+    // 2) 询问是否连带删除 DDNS CNAME（三态：true=连带删除，false=只删 ESA，null=取消）
     let purgeDdns = false;
     if (plan.ddnsSub) {
-      purgeDdns = await confirmDialog({
+      const choice = await confirmDialog({
         title: '删除 ESA 加速域名',
-        message: `将删除 ESA 加速域名：${plan.name}\n\n是否连带删除 Lucky DDNS 中的 CNAME 记录「${plan.ddnsSub}」？\n\n确定 = 一并删除（域名将完全不可访问）\n取消 = 只删 ESA 加速域名（DNS CNAME 保留，解析仍在但不走 ESA）`,
+        message: `将删除 ESA 加速域名 ${plan.name}，并可连带删除 Lucky DDNS 中的 CNAME 记录「${plan.ddnsSub}」\n\n「连带删除」= 一并删除（域名将完全不可访问）\n「只删 ESA」= 仅删除 ESA 加速域名（DNS CNAME 保留，解析仍在但不走 ESA）`,
         okLabel: '连带删除',
         cancelLabel: '只删 ESA',
         danger: true,
       });
+      if (choice === null) {
+        appendLog('删除 ESA', 'warn', `用户取消：${domain}`);
+        return;
+      }
+      purgeDdns = choice === true;
     } else {
       const ok = await confirmDialog({
         title: '删除 ESA 加速域名',
@@ -574,8 +579,8 @@ export function openExistingLuckyModal(key) {
     <button type="button" class="btn" data-existing-detail-action="open" data-domain="${escapeHtml(enabled ? accelDomain : domain)}" data-port="${enabled ? '' : escapeHtml(rule.listenPort || '')}" title="打开域名">
       <i data-lucide="external-link"></i><span>打开</span>
     </button>
-    <button type="button" class="btn" data-existing-detail-action="import" data-key="${escapeHtml(rule.key)}" ${rule.managed ? '' : 'disabled'} title="${rule.managed ? '导入为面板应用' : '手动规则不支持导入'}">
-      <i data-lucide="download"></i><span>${rule.managed ? '导入为面板应用' : '手动规则'}</span>
+    <button type="button" class="btn" data-existing-detail-action="import" data-key="${escapeHtml(rule.key)}" ${rule.managed ? 'disabled' : ''} title="${rule.managed ? '已由面板管理，无需导入' : '导入为面板应用'}">
+      <i data-lucide="${rule.managed ? 'check' : 'download'}"></i><span>${rule.managed ? '已由面板管理' : '导入为面板应用'}</span>
     </button>
     <button type="button" class="btn ${enabled ? 'btn-done' : 'btn-secondary'}" data-existing-detail-action="enable-esa" data-domain="${escapeHtml(domain)}" data-target="${escapeHtml(domain)}" data-accel="${escapeHtml(accelDomain)}" ${enabled || !accelDomain ? 'disabled' : ''} title="${enabled ? `已开通 ${escapeHtml(accelDomain)}` : accelDomain ? `开通 ESA：${escapeHtml(accelDomain)} -> ${escapeHtml(domain)}` : '未配置 ESA 站点'}">
       <i data-lucide="${enabled ? 'check-circle' : 'globe'}"></i><span>${enabled ? '已开通 ESA' : '开通 ESA'}</span>

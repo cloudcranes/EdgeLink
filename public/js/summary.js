@@ -8,7 +8,8 @@ function setText(id, text, tone, title) {
   if (!el) return;
   el.textContent = text;
   el.className = `health-metric-value ${tone || ''}`.trim();
-  if (title) el.title = title;
+  // 始终覆盖 title，避免上一次的错误提示残留在恢复正常的指标上
+  el.title = title || '';
 }
 
 function numFlash(id) {
@@ -52,15 +53,42 @@ export async function refreshSummary() {
 
     // 4 周围小指标
     setText('health-metric-apps', total > 0 ? `${total}${errorApps.length ? ` / ${errorApps.length} 异常` : ''}` : '—', errorApps.length ? 'warn' : 'ok');
-    setText('health-metric-cdn', s.esaPanelDomains ? `${s.esaPanelDomains} 加速` : '—', s.esaPanelDomains ? 'ok' : 'muted');
-    setText('health-metric-lucky', s.lucky?.ok ? 'OK' : (s.lucky?.error ? '异常' : '—'), s.lucky?.ok ? 'ok' : (s.lucky?.error ? 'danger' : 'muted'));
+    setText('health-metric-cdn', s.esaPanelDomains ? `${s.esaPanelDomains} 个` : '—', s.esaPanelDomains ? 'ok' : 'muted', '面板管理的 ESA 加速域名（*.cdn）数量');
+    setText(
+      'health-metric-lucky',
+      s.lucky?.ok ? 'OK' : (s.lucky?.error ? '异常' : '—'),
+      s.lucky?.ok ? 'ok' : (s.lucky?.error ? 'danger' : 'muted'),
+      s.lucky?.ok ? 'Lucky API 连接正常' : (s.lucky?.error || ''),
+    );
     const certOk = s.esaCdnCertificate && s.luckyNasSsl && s.luckyDdnsNasTask;
     const certDetail = [
       s.esaCdnCertificate ? '✓ ESA(*.cdn)' : '✗ ESA(*.cdn)',
       s.luckyNasSsl ? '✓ Lucky(*.nas)' : '✗ Lucky(*.nas)',
       s.luckyDdnsNasTask ? '✓ DDNS' : '✗ DDNS',
     ].join(' ');
-    setText('health-metric-cert', certOk ? '齐备' : '缺失', certOk ? 'ok' : 'warn', certDetail);
+    // 新后端：按证书最近到期剩余天数展示；旧后端无 certs 字段时回退齐备/缺失
+    const worstDaysLeft = s.certs?.worstDaysLeft;
+    if (worstDaysLeft !== null && worstDaysLeft !== undefined && Number.isFinite(Number(worstDaysLeft))) {
+      const daysLeft = Number(worstDaysLeft);
+      const level = s.certs?.level;
+      const certTone = level === 'critical' ? 'danger' : level === 'warn' ? 'warn' : 'ok';
+      setText('health-metric-cert', `${daysLeft} 天`, certTone, `${certDetail} · 最近到期剩余 ${daysLeft} 天`);
+    } else {
+      setText('health-metric-cert', certOk ? '齐备' : '缺失', certOk ? 'ok' : 'warn', certDetail);
+    }
+
+    // 顶栏告警铃铛：由摘要中的活跃告警数驱动，无字段时隐藏
+    const bellCountEl = document.getElementById('alert-bell-count');
+    if (bellCountEl) {
+      const activeAlerts = Number(s.alerts?.active);
+      if (s.alerts?.active != null && Number.isFinite(activeAlerts) && activeAlerts > 0) {
+        bellCountEl.textContent = String(activeAlerts);
+        bellCountEl.hidden = false;
+      } else {
+        bellCountEl.textContent = '0';
+        bellCountEl.hidden = true;
+      }
+    }
 
     // 异常悬浮按钮
     const fab = document.getElementById('exception-fab');

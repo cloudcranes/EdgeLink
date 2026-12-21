@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -19,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ['20', '22']
+        node: ['22', '24']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,10 +28,11 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Run tests
         id: run-tests
-        run: npm test 2>&1 | tee test-output.log; echo "exit=$?"
-        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee test-output.log
       - name: Upload test log on failure
-        if: steps.run-tests.outcome == 'failure'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-failure-node-${{ matrix.node }}
@@ -44,6 +44,9 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 

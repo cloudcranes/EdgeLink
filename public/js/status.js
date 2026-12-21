@@ -38,12 +38,17 @@ function renderStatus(status) {
 
 export async function refreshStatus() {
   const button = document.getElementById('refresh-status');
-  const icon = button ? button.querySelector('i') : null;
+  // refreshIcons 会把 <i data-lucide> 替换为 <svg data-lucide>，必须每次重新查询当前图标节点
+  const setIcon = (name) => {
+    if (!button) return;
+    const icon = button.querySelector('i, svg[data-lucide]');
+    if (icon) icon.setAttribute('data-lucide', name);
+    refreshIcons();
+  };
   if (button) {
     button.disabled = true;
     button.classList.add('is-loading');
-    if (icon) icon.dataset.lucide = 'loader-circle';
-    refreshIcons();
+    setIcon('loader-circle');
   }
   try {
     const data = await api.fetchStatus();
@@ -59,8 +64,7 @@ export async function refreshStatus() {
     if (button) {
       button.disabled = false;
       button.classList.remove('is-loading');
-      icon.dataset.lucide = 'refresh-cw';
-      refreshIcons();
+      setIcon('refresh-cw');
     }
   }
 }

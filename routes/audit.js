@@ -1,13 +1,21 @@
 // 一致性巡检：面板配置 vs 实际 Lucky/ESA 状态 + 一键修复
-const { GATEWAY_RULE_NAME } = require('../lib/constants');
 const { readConfig } = require('../lib/config');
-const { nasDomainOf, cdnDomainOf, validateLuckySelfReference } = require('../lib/normalize');
-const { getLuckyRules, managedProxyKey, isManagedProxyKey, luckyLogin, luckyRequest } = require('../lib/lucky');
+const {
+  normalizeDomain,
+  nasDomainOf,
+  cdnDomainOf,
+  nativeDomainOf,
+  isCustomDomainManaged,
+  validateLuckySelfReference,
+} = require('../lib/normalize');
+const { getLuckyRules, managedProxyKey, isManagedProxyKey, findGatewayRule, luckyLogin, luckyRequest } = require('../lib/lucky');
 const { getEsaClient, esaListDomains } = require('../lib/esa');
-const { getLuckyDdnsTasks } = require('../lib/ddns');
+const { getLuckyDdnsTasks, readRecordDetail } = require('../lib/ddns');
 const { applyLucky, enableEsaDomain } = require('../lib/deploy');
 const { pushServerLog } = require('../lib/logs');
 const { asyncHandler } = require('../utils/http');
+const { appendOperation, actorOf } = require('../lib/oplog');
+const { authHasScope, sendForbidden } = require('../middleware/scopes');
 
 function register(app) {
   // 一致性巡检：面板配置 vs 实际 Lucky/ESA 状态
@@ -28,13 +36,13 @@ function register(app) {
         summary.luckyRules = allProxies.length;
         const luckyDomains = new Set(allProxies.map((p) => (p.Domains || [])[0]).filter(Boolean));
         for (const app of config.apps || []) {
-          const nas = nasDomainOf(app, config);
-          if (!nas) continue;
-          const proxy = allProxies.find((p) => (p.Domains || []).includes(nas));
+          const native = nativeDomainOf(app, config);
+          if (!native) continue;
+          const proxy = allProxies.find((p) => (p.Domains || []).includes(native));
           if (!proxy) {
-            issues.push({ type: 'lucky-missing', level: 'error', app: app.name, detail: `Lucky 缺少 ${nas} 的反代子规则` });
+            issues.push({ type: 'lucky-missing', level: 'error', app: app.name, detail: `Lucky 缺少 ${native} 的反代子规则` });
           } else if (proxy.Enable !== (app.luckyEnabled !== false)) {
-            issues.push({ type: 'lucky-enabled', level: 'warn', app: app.name, detail: `${nas} 反代开关不一致（Lucky=${proxy.Enable}, 面板=${app.luckyEnabled !== false}）` });
+            issues.push({ type: 'lucky-enabled', level: 'warn', app: app.name, detail: `${native} 反代开关不一致（Lucky=${proxy.Enable}, 面板=${app.luckyEnabled !== false}）` });
           }
           // 认证一致性：面板用网页认证（WebAuth），Lucky 上 WebAuth 或 EnableBasicAuth 任一开启都算"开"
           const proxyAuthOn = proxy.WebAuth === true || (proxy.EnableBasicAuth === true && !!proxy.BasicAuthUser);
@@ -44,7 +52,7 @@ function register(app) {
               type: 'lucky-auth-mismatch',
               level: 'warn',
               app: app.name,
-              detail: `${nas} 认证状态不一致（Lucky=${proxyAuthOn ? '开' : '关'}，面板=${appAuthOn ? '开' : '关'}）。请在面板重新点击「同步」或在 Lucky 后台手动调整`,
+              detail: `${native} 认证状态不一致（Lucky=${proxyAuthOn ? '开' : '关'}，面板=${appAuthOn ? '开' : '关'}）。请在面板重新点击「同步」或在 Lucky 后台手动调整`,
             });
           }
         }
@@ -102,15 +110,28 @@ function register(app) {
           const cdnCnameSet = new Set();
           for (const task of tasks || []) {
             for (const r of task.Records || []) {
-              if (r.Type === 'CNAME' && String(r.SubDomain || '').endsWith('.cdn')) {
-                cdnCnameSet.add(String(r.SubDomain).toLowerCase());
+              const d = readRecordDetail(r);
+              if (d.type === 'CNAME' && d.subDomainName) {
+                cdnCnameSet.add(d.subDomainName);
               }
             }
           }
+          const root = String(rootDomain || '').toLowerCase();
           for (const app of config.apps || []) {
             if (app.esaEnabled === false) continue;
-            const cdnSub = `${app.prefix}.cdn`.toLowerCase();
-            if (!cdnCnameSet.has(cdnSub)) {
+            const customRaw = String(app.customDomain || '').trim();
+            let cdnSub = '';
+            if (customRaw) {
+              // 根域内 customDomain 的 CNAME 子域为相对根域部分；域外 customDomain 不做 CNAME 期望
+              if (isCustomDomainManaged(app, config) && root) {
+                const cdnHost = normalizeDomain(cdnDomainOf(app, config));
+                cdnSub = cdnHost.endsWith(`.${root}`) ? cdnHost.slice(0, -(root.length + 1)) : '';
+              }
+            } else if (app.prefix) {
+              cdnSub = `${app.prefix}.cdn`.toLowerCase();
+            }
+            if (!cdnSub) continue;
+            if (!cdnCnameSet.has(cdnSub.toLowerCase())) {
               issues.push({
                 type: 'lucky-cname-missing',
                 level: 'warn',
@@ -138,32 +159,70 @@ function register(app) {
       const logs = [];
       const targetAppId = req.body?.appId || null;
       const purgeOrphans = !!req.body?.purgeOrphans;
+      // 条件 admin：purgeOrphans 为真（含 dryRun 预演）才要求 admin；普通修复 ops 即可
+      if (purgeOrphans && !authHasScope(req, 'admin')) {
+        sendForbidden(res);
+        return;
+      }
       const purgeOrphansDryRun = purgeOrphans && req.body?.confirm !== 'yes-i-am-sure';
       const rootDomain = String(config.esa?.rootDomain || '').toLowerCase();
-      const { rules } = await getLuckyRules(config);
+      const startedAt = Date.now();
+      const actor = actorOf(req);
+      const target = targetAppId || 'all';
+      let recorded = false;
+      const fixStatus = (fixedList, errorList, logList) => {
+        const hasLogError = (logList || []).some((l) => l && l.status === 'error');
+        const hasLogWarn = (logList || []).some((l) => l && l.status === 'warn');
+        if ((!errorList || errorList.length === 0) && !hasLogError && !hasLogWarn) return 'ok';
+        if (fixedList && fixedList.length > 0) return 'partial';
+        return hasLogError || (errorList && errorList.length > 0) ? 'failed' : 'partial';
+      };
+      const recordFix = (status, summary) => {
+        if (recorded) return;
+        recorded = true;
+        appendOperation({
+          action: 'audit_fix',
+          target,
+          status,
+          durationMs: Date.now() - startedAt,
+          summary,
+          steps: logs,
+          actor,
+        });
+      };
+      const failFix = (error) => {
+        if (!purgeOrphansDryRun) {
+          recordFix('failed', error && error.message ? error.message : String(error));
+        }
+      };
+      let rules;
+      try {
+        const data = await getLuckyRules(config);
+        rules = data.rules;
+      } catch (error) {
+        failFix(error);
+        throw error;
+      }
       const allProxies = (rules || []).flatMap((r) => r.ProxyList || []);
       // 收集面板 apps 期望的子规则 Key
       const managedKeys = new Set((config.apps || []).map((a) => managedProxyKey(a.id)));
       // 孤儿：Lucky 上存在但面板已已删除（无对应 app）的 lucky-esa-* 子规则
       const orphans = allProxies.filter((p) => isManagedProxyKey(p.Key) && !managedKeys.has(p.Key));
-      if (purgeOrphansDryRun && orphans.length > 0) {
+      // 只要处于 purgeOrphans 预演（未带 confirm），立即返回 dryRun，不继续执行任何普通修复
+      if (purgeOrphansDryRun) {
         return res.json({
           ok: true,
           dryRun: true,
           willRemove: orphans.map((o) => ({ key: o.Key, domains: o.Domains, locations: o.Locations })),
-          message: `dryRun 模式：${orphans.length} 条孤儿将被删除。要真删请带 confirm="yes-i-am-sure"`,
+          message:
+            orphans.length > 0
+              ? `dryRun 模式：${orphans.length} 条孤儿将被删除。要真删请带 confirm="yes-i-am-sure"`
+              : 'dryRun 模式：未发现孤儿 Lucky 子规则，无变更。要真删请带 confirm="yes-i-am-sure"',
         });
       }
       if (purgeOrphans && orphans.length > 0) {
         // 找出 Lucky 主规则（带 ProxyList 的那条），从 ProxyList 里过滤掉孤儿，回写
-        const gatewayPort = Number(config.gateway.listenPort) || 8443;
-        const gatewayRule =
-          rules.find(
-            (r) =>
-              (config.gateway.ruleKey && r.RuleKey === config.gateway.ruleKey) ||
-              r.RuleName === GATEWAY_RULE_NAME ||
-              Number(r.ListenPort) === gatewayPort,
-          ) || null;
+        const gatewayRule = findGatewayRule(rules, config) || null;
         if (gatewayRule) {
           const orphanKeys = orphans.map((o) => o.Key);
           const before = gatewayRule.ProxyList.length;
@@ -188,34 +247,50 @@ function register(app) {
 
       let esaNames = new Set();
       if (config.esa?.siteId) {
-        const client = getEsaClient(config.esa);
-        esaNames = new Set((await esaListDomains(client, config.esa.siteId)).map((d) => d.name));
+        try {
+          const client = getEsaClient(config.esa);
+          esaNames = new Set((await esaListDomains(client, config.esa.siteId)).map((d) => d.name));
+        } catch (error) {
+          failFix(error);
+          throw error;
+        }
       }
-      // 收集 Lucky DDNS 已存在的 .cdn CNAME 子域；用于判断 lucky-cname-missing
+      // 收集 Lucky DDNS 已存在的 CNAME 子域；用于判断 lucky-cname-missing
       let luckyCdnCnameSet = new Set();
       if (config.lucky?.baseUrl && (config.lucky?.openToken || (config.lucky?.account && config.lucky?.password))) {
         try {
           const tasks = await getLuckyDdnsTasks(config);
           for (const task of tasks || []) {
             for (const r of task.Records || []) {
-              if (r.Type === 'CNAME' && String(r.SubDomain || '').endsWith('.cdn')) {
-                luckyCdnCnameSet.add(String(r.SubDomain).toLowerCase());
+              const d = readRecordDetail(r);
+              if (d.type === 'CNAME' && d.subDomainName) {
+                luckyCdnCnameSet.add(d.subDomainName);
               }
             }
           }
         } catch {}
       }
       const fixable = [];
+      const root = normalizeDomain(rootDomain);
       for (const app of config.apps || []) {
         if (targetAppId && app.id !== targetAppId) continue;
+        const native = nativeDomainOf(app, config);
         const nas = nasDomainOf(app, config);
-        const proxy = nas ? allProxies.find((p) => (p.Domains || []).includes(nas)) : null;
-        const luckyNeedsFix = !!nas && (!proxy || proxy.Enable !== (app.luckyEnabled !== false));
-        const cdn = `${app.prefix}.cdn.${rootDomain}`.toLowerCase();
-        const cdnSub = `${app.prefix}.cdn`.toLowerCase();
-        const esaEnabled = app.esaEnabled !== false && !!config.esa?.siteId && !!rootDomain;
+        const proxy = native ? allProxies.find((p) => (p.Domains || []).includes(native)) : null;
+        const luckyNeedsFix = !!native && (!proxy || proxy.Enable !== (app.luckyEnabled !== false));
+        const cdn = normalizeDomain(cdnDomainOf(app, config));
+        const customRaw = String(app.customDomain || '').trim();
+        let cdnSub = '';
+        if (customRaw) {
+          if (isCustomDomainManaged(app, config) && root && cdn.endsWith(`.${root}`)) {
+            cdnSub = cdn.slice(0, -(root.length + 1)).toLowerCase();
+          }
+        } else if (app.prefix) {
+          cdnSub = `${app.prefix}.cdn`.toLowerCase();
+        }
+        const esaEnabled = app.esaEnabled !== false && !!config.esa?.siteId && !!rootDomain && !!cdn;
         const esaMissing = esaEnabled && !esaNames.has(cdn);
-        const cnameMissing = esaEnabled && !luckyCdnCnameSet.has(cdnSub);
+        const cnameMissing = esaEnabled && !!cdnSub && !luckyCdnCnameSet.has(cdnSub);
         // 任何 ESA 维度（加速域名缺失 或 Lucky CNAME 缺失）都触发幂等 enableEsaDomain
         const esaNeedsFix = esaEnabled && (esaMissing || cnameMissing);
         if (luckyNeedsFix || esaNeedsFix) {
@@ -223,7 +298,21 @@ function register(app) {
         }
       }
       if (fixable.length === 0) {
-        return res.json({ ok: true, fixed: [], errors: [], logs: [], message: '未发现可修复的差异' });
+        const orphanCleanupLog = logs.find((l) => l && l.step === '孤儿 Lucky 子规则' && l.status === 'ok');
+        const cleanedOrphans = orphanCleanupLog ? orphans.length : 0;
+        const message =
+          cleanedOrphans > 0
+            ? `已清理 ${cleanedOrphans} 条孤儿 Lucky 子规则，未发现其它可修复的差异`
+            : '未发现可修复的差异';
+        recordFix(fixStatus([], [], logs), message);
+        return res.json({
+          ok: true,
+          fixed: [],
+          errors: [],
+          logs,
+          cleanedOrphans,
+          message,
+        });
       }
       const fixed = [];
       const errors = [];
@@ -235,8 +324,21 @@ function register(app) {
           }
           if (esaNeedsFix) {
             const nas = nasDomainOf(app, config);
-            const cdn = `${app.prefix}.cdn.${rootDomain}`.toLowerCase();
+            const cdn = normalizeDomain(cdnDomainOf(app, config));
             const r = await enableEsaDomain(config, cdn, nas, `面板修复 ${label}`);
+            const failureMessages = [];
+            if (r.ddns && r.ddns.error) failureMessages.push(`Lucky DDNS CNAME：${r.ddns.error}`);
+            if (r.nasAaaa && r.nasAaaa.error) failureMessages.push(`Lucky DDNS nas AAAA：${r.nasAaaa.error}`);
+            if (failureMessages.length > 0) {
+              const message = failureMessages.join('；');
+              errors.push({ app: label, message });
+              logs.push({ step: '修复 ESA', status: 'error', detail: `${label}: ${message}` });
+              continue;
+            }
+            if (r.ddns && r.ddns.warning) {
+              logs.push({ step: '修复 ESA', status: 'warn', detail: `${label}: ${r.ddns.warning}` });
+              continue;
+            }
             logs.push({ step: '修复 ESA', status: 'ok', detail: r.message });
           }
           fixed.push(label);
@@ -248,7 +350,9 @@ function register(app) {
       for (const item of logs) {
         pushServerLog(item.step, item.status, item.detail);
       }
-      res.json({ ok: true, fixed, errors, logs, message: fixed.length ? `已修复 ${fixed.join('、')}` : '修复未完成' });
+      const message = fixed.length ? `已修复 ${fixed.join('、')}` : '修复未完成';
+      recordFix(fixStatus(fixed, errors, logs), errors.length ? `${message}（${errors.length} 项失败）` : message);
+      res.json({ ok: true, fixed, errors, logs, message });
     }),
   );
 }

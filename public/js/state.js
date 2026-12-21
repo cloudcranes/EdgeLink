@@ -1,10 +1,14 @@
 import { api } from './api.js';
 import { escapeHtml, setSaveState } from './ui.js';
 import { renderBasicAuth } from './settings.js';
+import { gatherNotifications, renderNotifications } from './notify-ui.js';
+import { gatherScheduler, renderScheduler } from './scheduler-ui.js';
 export const state = {
   config: null,
   sites: [],
   editingId: null,
+  // 应用模板/预设缓存：{ builtin: [], custom: [] }（由 apps.js loadPresets 填充）
+  presets: { builtin: [], custom: [] },
 };
 
 // 域名前缀模型派生：{prefix}.nas.{root} / {prefix}.cdn.{root} / {prefix}.{root}
@@ -18,6 +22,8 @@ export function nasDomainFor(app, rootDomain) {
 
 export function cdnDomainFor(app, rootDomain) {
   if (!app) return '';
+  // 自定义域名优先于 legacy 外网域名与默认 {prefix}.cdn.{root}
+  if (app.customDomain) return app.customDomain;
   if (app.externalDomain) return app.externalDomain;
   if (!app.prefix || !rootDomain) return '';
   return `${app.prefix}.cdn.${rootDomain}`;
@@ -74,8 +80,35 @@ export function gatherConfig() {
       originReadTimeout: Number(document.getElementById('gateway-read-timeout').value) || 30,
     },
     apps: state.config?.apps || [],
+    notifications: gatherNotifications(),
+    certs: {
+      warnDays: readNumberFromForm('certs-warn-days', 30),
+      criticalDays: readNumberFromForm('certs-critical-days', 7),
+    },
+    alerts: {
+      enabled: readCheckboxFromForm('alerts-enabled', true),
+      failThreshold: readNumberFromForm('alerts-fail-threshold', 2),
+    },
+    // 后台巡检设置随主保存一并持久化，避免设置页修改被静默丢弃
+    scheduler: gatherScheduler(state.config?.scheduler),
   };
 }
+
+function readNumberFromForm(id, fallback) {
+  const el = document.getElementById(id);
+  if (!el) return fallback;
+  const raw = el.value;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function readCheckboxFromForm(id, fallback) {
+  const el = document.getElementById(id);
+  if (!el) return fallback;
+  return el.checked === true;
+}
+
 function readBasicAuthUsers() {
   const wrap = document.getElementById('basic-auth-users');
   if (!wrap) return [];
@@ -102,7 +135,19 @@ export function fillFormFromConfig(config) {
   document.getElementById('gateway-enable-tls').checked = !!config.gateway.enableTls;
   document.getElementById('gateway-origin-verify').checked = !!config.gateway.originVerify;
   document.getElementById('gateway-read-timeout').value = config.gateway.originReadTimeout ?? '';
+  const certsCfg = config.certs || {};
+  const certWarnEl = document.getElementById('certs-warn-days');
+  if (certWarnEl) certWarnEl.value = certsCfg.warnDays ?? 30;
+  const certCriticalEl = document.getElementById('certs-critical-days');
+  if (certCriticalEl) certCriticalEl.value = certsCfg.criticalDays ?? 7;
+  const alertsCfg = config.alerts || {};
+  const alertsEnabledEl = document.getElementById('alerts-enabled');
+  if (alertsEnabledEl) alertsEnabledEl.checked = alertsCfg.enabled !== false;
+  const alertsThresholdEl = document.getElementById('alerts-fail-threshold');
+  if (alertsThresholdEl) alertsThresholdEl.value = alertsCfg.failThreshold ?? 2;
   renderBasicAuth(config);
+  renderNotifications(config);
+  renderScheduler(config);
 }
 
 export function renderSiteSelect() {
@@ -124,7 +169,7 @@ export function renderSiteSelect() {
 
 export function setConfig(config) {
   state.config = config;
-  document.dispatchEvent(new CustomEvent('config-changed'));
+  document.dispatchEvent(new CustomEvent('config-changed', { detail: { config } }));
 }
 
 // 用服务端连通自检返回的权威状态回写内存应用列表（不触发 config-changed，避免清脏标记）。

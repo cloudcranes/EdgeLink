@@ -1,21 +1,21 @@
 # 后端模块化设计文档（激进档）
 
-> **状态**：待用户确认边界后实施
-> **目标**：将 `server.js`（3500+ 行单文件）拆为 `lib/` + `routes/` + `middleware/` 三层结构
+> **状态**：已实施并归档（历史设计文档，仅供追溯；当前结构以仓库代码为准）
+> **目标**：将 `server.js` 拆为 `lib/` + `routes/` + `middleware/` 三层结构
 > **约束**：
-> - 现有 85 个测试全部保持通过
+> - 现有全量测试全部保持通过
 > - `module.exports` 向后兼容（`require('../server.js')` 仍能拿到）
-> - 85 测试用 `readFileSync('../server.js')` 做静态分析，不能因为重构破坏正则断言
+> - 全量测试用 `readFileSync('../server.js')` 做静态分析，不能因为重构破坏正则断言
 
 ---
 
 ## 1. 现状盘点
 
-### 1.1 server.js 体量
-- **文件**：`server.js`，3500+ 行（2026-09-15）
+### 1.1 server.js 体量（设计时快照，2026-09-15）
+- **文件**：`server.js`，设计时为单文件（当前已拆分为多模块）
 - **代码块**：30+ HTTP 路由 + 30+ 辅助函数 + 2 个 SDK 集成
 
-### 1.2 现有职责区（注释已自然划分）
+### 1.2 现有职责区（注释已自然划分；行号/行数为历史快照，仅供追溯）
 | 区域 | 行号 | 行数 | 职责 |
 |---|---|---|---|
 | 启动 + 路径常量 | 1-25 | ~25 | env 变量、路径常量 |
@@ -52,7 +52,7 @@
 | `HEALTH_H_MAX_POINTS` | 常量 | 1075 | 全局 | `lib/constants.js` |
 
 ### 1.4 关键测试断言（不能破坏）
-85 测试中，下述断言锁定了 server.js 的内联结构，拆分后必须保证这些字符串仍在 server.js 中（或者把函数保留为 re-export）：
+设计时的全量测试中，下述断言锁定了 server.js 的内联结构，拆分后必须保证这些字符串仍在 server.js 中（或者把函数保留为 re-export）：
 - `destructive-safety.test.js`：
   - `/cleanup-residue/`、`/alidnsListRecords/`、`/alidnsDeleteRecord/`、`/cleanup-residue[\s\S]{0,2500}dryRun/`（锁后端端点 + dryRun）
   - `ddns.js`、`main.js` 中 `cleanupResidue` / `recordDeleteDdns` 的引用
@@ -70,7 +70,7 @@
 - **server.js 缩到 < 250 行**：仅启动 + 中间件 + 路由注册 + listen
 - **每个 lib/*.js ≤ 500 行**：单一职责，可独立读懂
 - **每个 routes/*.js ≤ 150 行**：一个业务域一个文件
-- **测试 100% 通过**：85 测试 + 重启服务验证
+- **测试 100% 通过**：全量测试 + 重启服务验证
 
 ### 2.2 原则
 1. **依赖单向**：高层依赖低层，不允许反向
@@ -111,11 +111,11 @@ routes/
   audit.js                      /api/audit GET + /api/audit/fix POST
   maintenance.js                /api/precheck/ports + /api/precheck/audit
   logs.js                       /api/logs GET + /api/logs/stream SSE
+  diagnostics.js                /api/diagnostics/esa-cname GET + /api/diagnostics/esa-cname/fix POST
 middleware/
   auth.js                       /api/* 访问口令校验
-  errors.js                     全局错误兜底（暂留空，asyncHandler 已够用）
 utils/
-  http.js                       asyncHandler 包装（独立于 express）
+  http.js                       asyncHandler 包装 + errorMiddleware 统一错误兜底（独立于 express）
 ```
 
 ### 3.1 路由文件实际清单（来自 server.js 当前路由）
@@ -134,6 +134,7 @@ utils/
 | `routes/audit.js` | `GET /api/audit` + `POST /api/audit/fix` | ~120 |
 | `routes/maintenance.js` | `GET /api/precheck/ports`（迁移自 lucky.js）+ 巡检相关 | 视具体合并情况 |
 | `routes/logs.js` | `GET /api/logs` + `GET /api/logs/stream` | ~30 |
+| `routes/diagnostics.js` | `GET /api/diagnostics/esa-cname` + `POST /api/diagnostics/esa-cname/fix` | 后增（归档时补充） |
 
 ---
 
@@ -237,7 +238,7 @@ function registerRoutes(app) {
     './routes/lucky',  './routes/esa',    './routes/ddns',
     './routes/apps',   './routes/health', './routes/summary',
     './routes/status', './routes/audit',  './routes/maintenance',
-    './routes/logs',
+    './routes/logs',   './routes/diagnostics',
   ]) {
     require(mod).register(app);
   }
@@ -262,7 +263,7 @@ function registerRoutes(app) {
 ## 6. 测试兼容策略
 
 ### 6.1 关键问题
-85 个测试中有：
+设计时的全量测试中有：
 1. **4 个测试 `require('../server.js')`**：`app-status.test.js` 等 — 需要 server.js 仍导出 `normalizeApp` 等
 2. **多个测试 `readFileSync('../server.js')` 静态分析**：`destructive-safety.test.js`、`esa-list-domains-id.test.js`、`esa-patch-record.test.js`、`backend-offline.test.js` 等
 3. **`backend-offline.test.js` 是最重的**：mock SDK + 调用 30+ 路由端到端，HTTP 级别
@@ -329,62 +330,62 @@ module.exports = {
 
 ## 7. 实施步骤（10 步）
 
-每步完成后跑 85 测试确认绿，否则回滚该步。
+每步完成后跑全量测试确认绿，否则回滚该步。
 
 ### Step 1: 创建 `lib/constants.js` + `lib/normalize.js`（叶子节点）
 - 提取 `DOMAIN_RE`、`MASK`、所有常量
 - 提取 `normalizeApp`、`normalizeDomain`、`normalizeTarget`、`normalizeBaseUrl`、`normalizeApiPrefix`
 - 提取 `validateLuckySelfReference`、`assertDomain`、`certificateCoversDomain`
 - **不导出现在 server.js 的任何函数**，避免重复。改为 server.js 删原定义，从 lib require
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 2: 创建 `lib/config.js`
 - 提取 `defaultConfig`、`readConfig`、`writeConfig`、`mergeConfig`、`sanitizeConfig`
 - `CONFIG_PATH` 在此模块内（env override）
 - server.js 改为 `const { readConfig } = require('./lib/config');`
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 3: 创建 `lib/logs.js` + `lib/snapshots.js`
 - `logs.js`：导出 `pushServerLog`、`pushLogToClients`、`getServerLogs`、`subscribeLogClient`（订阅 SSE）
 - `snapshots.js`：导出 `saveSnapshot`、`listSnapshots`、`loadSnapshot`
 - server.js 删原 `serverLogs[]` 等，改为 require
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 4: 创建 `lib/lucky.js` + `lib/esa.js` + `lib/alidns.js`
 - 三个独立 SDK 封装模块，互相不依赖
 - 每个导出对应的 client 函数
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 5: 创建 `lib/ddns.js`
 - 提取 `getLuckyDdnsTasks` + `findEsaDdnsTask` + `findDdnsTaskByType` + `addDdns*` + `deleteDdnsRecords` + `recordMatches` + `readRecordDetail` + `hasNasDdnsRecords`
 - 依赖 `lib/lucky.js`、`lib/esa.js`（间接）
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 6: 创建 `lib/health.js`
 - 提取 health history 持久化 + DoH 缓存 + setAppStatus + scheduleLiveCheck + probeUrl
 - 依赖 `lib/lucky.js`、`lib/esa.js`、`lib/logs.js`、`lib/snapshots.js`、`lib/config.js`
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 7: 创建 `lib/deploy.js`
 - 提取 `applyLucky`、`enableEsaDomain`、`disableEsaDomain`、`validateDeployConfig`、`createNasDdnsTask`、`runAppHealth`
 - 依赖 `lib/lucky.js`、`lib/esa.js`、`lib/ddns.js`、`lib/health.js`、`lib/config.js`、`lib/logs.js`、`lib/snapshots.js`、`lib/normalize.js`
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 8: 创建 `middleware/auth.js`
 - 提取当前 `/api/*` 访问口令校验中间件
 - server.js 改为 `app.use('/api', require('./middleware/auth').apiAuth)`
-- 测试：85 全绿
+- 测试：全量测试全绿
 
-### Step 9: 创建 12 个 `routes/*.js`
+### Step 9: 创建 `routes/*.js` 路由文件
 - 拆分所有 30+ 路由到对应文件
 - 每个 `register(app)` 函数
 - server.js `require('./routes/X').register(app)`
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### Step 10: 精简 `server.js` + 重导出
 - 收缩到 < 250 行
 - 加 `module.exports` 重导出所有原函数（向后兼容）
-- 测试：85 全绿
+- 测试：全量测试全绿
 
 ### 实施总时长
 - 每步 ~15-25 分钟
@@ -399,12 +400,12 @@ module.exports = {
 ### 8.1 文件级
 - [ ] `lib/constants.js`、`lib/normalize.js`、`lib/config.js`、`lib/logs.js`、`lib/snapshots.js`、`lib/lucky.js`、`lib/esa.js`、`lib/alidns.js`、`lib/ddns.js`、`lib/health.js`、`lib/deploy.js` 共 11 个文件存在
 - [ ] `middleware/auth.js` 存在
-- [ ] `routes/*.js` 12 个文件存在
+- [ ] `routes/*.js` 各业务路由文件存在（当前含 diagnostics.js）
 - [ ] `server.js` ≤ 250 行（实际目标 < 200）
 - [ ] 无循环依赖（通过 `node --check` 加载验证）
 
 ### 8.2 测试
-- [ ] `node --test test/*.test.js` 全部通过（85/85）
+- [ ] `node --test test/*.test.js` 全部通过
 - [ ] `node --check server.js`、`node --check lib/*.js`、`node --check routes/*.js` 无语法错
 - [ ] 重启服务后 `/api/health` 200
 
@@ -436,7 +437,7 @@ module.exports = {
 
 ## 10. 后续可选优化（不在本次范围）
 
-- 加 `middleware/errors.js` 统一错误日志（暂留空）
+- 统一错误日志已由 `utils/http.js` 的 `errorMiddleware` 实现，无需新增模块
 - 加 `lib/cache.js` 抽象 ddoCache 模式（避免 health.js 与未来模块各自实现缓存）
 - 加 `lib/auth.js` 集中所有凭证校验
 - 加 `scripts/check-circular-deps.js`（CI 防回归）
@@ -510,7 +511,7 @@ app.use('/api', auth.apiAuth);
 // 注册路由
 const routes = [
   'config', 'panel', 'snapshots', 'lucky', 'esa', 'ddns',
-  'apps', 'health', 'summary', 'status', 'audit', 'maintenance', 'logs',
+  'apps', 'health', 'summary', 'status', 'audit', 'maintenance', 'logs', 'diagnostics',
 ];
 for (const name of routes) {
   require(`./routes/${name}`).register(app);

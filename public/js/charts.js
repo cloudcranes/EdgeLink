@@ -5,27 +5,57 @@ import { escapeHtml } from './ui.js';
 const SPARK_W = 240;
 const SPARK_H = 28;
 
+// 样本是否失败：显式 ok===false，或旧样本 status>=400
+function isFailedSample(p) {
+  if (!p) return false;
+  if (p.ok === false) return true;
+  return typeof p.status === 'number' && p.status >= 400;
+}
+
 /* ---------- 折线（sparkline）：返回 SVG 字符串 ---------- */
+// 成功路径保持原 polyline 渲染；失败样本以红色圆点标记，连续失败段额外叠加红色折线段。
 function buildSparkline(points, opts = {}) {
   const w = opts.width || SPARK_W;
   const h = opts.height || SPARK_H;
   if (!points || points.length < 2) {
     return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"></svg>`;
   }
-  const lats = points.map((p) => p.latency);
+  const lats = points.map((p) => (typeof p?.latency === 'number' && Number.isFinite(p.latency) ? p.latency : 0));
   const maxV = Math.max(...lats, 1);
   const minV = 0;
   const stepX = points.length > 1 ? w / (points.length - 1) : 0;
-  const pts = points
-    .map((p, i) => {
-      const x = i * stepX;
-      const y = h - ((p.latency - minV) / (maxV - minV)) * h;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
+  const coords = points.map((p, i) => ({
+    x: i * stepX,
+    y: h - ((lats[i] - minV) / (maxV - minV)) * h,
+    failed: isFailedSample(p),
+  }));
+  const toPoints = (list) => list.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+  const pts = toPoints(coords);
   const dotAttrs = opts.className ? `class="${opts.className}"` : '';
+  // 连续失败段（≥2 个相邻失败样本）叠加红色折线
+  const failSegments = [];
+  let run = [];
+  for (const c of coords) {
+    if (c.failed) {
+      run.push(c);
+    } else if (run.length > 0) {
+      if (run.length >= 2) failSegments.push(run);
+      run = [];
+    }
+  }
+  if (run.length >= 2) failSegments.push(run);
+  const failLines = failSegments
+    .map((seg) => `<polyline class="perf-line-fail" fill="none" stroke="var(--danger)" stroke-width="1.6" stroke-linejoin="round" points="${toPoints(seg)}"/>`)
+    .join('');
+  // 每个失败样本画红色圆点（r=2 便于小尺寸下可见）
+  const failDots = coords
+    .filter((c) => c.failed)
+    .map((c) => `<circle class="perf-line-fail-dot" cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="2" fill="var(--danger)"/>`)
+    .join('');
   return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">` +
     `<polyline ${dotAttrs} fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" points="${pts}"/>` +
+    failLines +
+    failDots +
     '</svg>';
 }
 
@@ -54,7 +84,7 @@ export function renderPerfLineChart(container, series, appsMeta = {}, opts = {})
     const meta = appsMeta[a.appId] || { name: a.appId.slice(0, 8) };
     const last = a.points[a.points.length - 1];
     const lastLat = last?.latency ?? '—';
-    const lastStatus = last?.ok === false || (last && last.status && last.status >= 400);
+    const lastStatus = isFailedSample(last);
     const opacity = APP_OPACITIES[idx % APP_OPACITIES.length];
     return `
       <div class="perf-line-row${lastStatus ? ' has-error' : ''}" style="color: var(--accent); opacity: ${opacity}">

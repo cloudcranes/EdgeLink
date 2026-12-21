@@ -1,0 +1,47 @@
+{
+  "name": "EdgeLink 面板",
+  "short_name": "EdgeLink",
+  "description": "本地面板：把 Lucky 反向代理与阿里云 ESA 加速配置好，实现域名免端口访问。",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "display": "standalone",
+  "orientation": "any",
+  "start_url": "/#/overview",
+  "scope": "/",
+  "background_color": "#11151c",
+  "theme_color": "#2f6fed",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "应用管理",
+      "short_name": "应用",
+      "url": "/#/apps",
+      "description": "管理域名应用与一键部署"
+    },
+    {
+      "name": "概览",
+      "short_name": "概览",
+      "url": "/#/overview",
+      "description": "查看系统健康度与性能趋势"
+    }
+  ]
+}
