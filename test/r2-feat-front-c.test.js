@@ -907,7 +907,7 @@ test('F2 backup-ui：refreshAutoBackup 拉取列表与状态；立即备份/测�
     const runBtn = env.ensure('backup-auto-run');
     runBtn.innerHTML = '<i data-lucide="database-backup"></i><span>立即备份</span>';
     const remoteBtn = env.ensure('backup-test-remote');
-    remoteBtn.innerHTML = '<i data-lucide="plug-flask"></i><span>测试远端</span>';
+    remoteBtn.innerHTML = '<i data-lucide="plug-zap"></i><span>测试远端</span>';
     const runHandler = (runBtn.listeners.get('click') || [])[0];
     const remoteHandler = (remoteBtn.listeners.get('click') || [])[0];
     assert.equal(typeof runHandler, 'function', '应绑定立即备份按钮');
