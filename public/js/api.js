@@ -317,6 +317,8 @@ export const api = {
     return request(`/api/app/precheck${qs ? `?${qs}` : ''}`);
   },
   fetchSummary: () => request('/api/summary'),
+  fetchHealthHistory: () => request('/api/health/history'),
+  fetchAppStatuses: () => request('/api/apps/status'),
   fetchAlerts: (status) => {
     const qs = status ? `?status=${encodeURIComponent(status)}` : '';
     return request(`/api/alerts${qs}`);

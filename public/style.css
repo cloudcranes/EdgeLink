@@ -29,6 +29,13 @@
   --font-sans: "Helvetica Neue", Helvetica, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "微软雅黑", Arial, sans-serif;
   --logs-bg: #0f172a;
   --logs-text: #cbd5e1;
+  --logs-muted: #94a3b8;
+  --logs-warn: #fbbf24;
+  --logs-error: #fca5a5;
+  --logs-step: #4ade80;
+  --logs-marker: #475569;
+  --logs-empty: #94a3b8;
+  --logs-strong: #e2e8f0;
   --sidebar-bg: #e1f0ff;
   --sidebar-active: #409eff;
   --topbar-h: 60px;
@@ -539,8 +546,7 @@ button {
 
 /* ---------- Panels ---------- */
 
-.apps-panel,
-.logs-panel {
+.apps-panel {
   background: var(--surface);
   backdrop-filter: blur(var(--blur));
   -webkit-backdrop-filter: blur(var(--blur));
@@ -1816,47 +1822,47 @@ td.primary {
 #logs li .log-time {
   display: inline-block;
   width: 78px;
-  color: var(--muted);
+  color: var(--logs-muted, #94a3b8);
   font-size: 11.5px;
   margin-right: 4px;
 }
 
 #logs li.warn {
-  color: #f3a657;
+  color: var(--logs-warn, #fbbf24);
 }
 
 #logs li .log-meta {
   margin-left: 64px;
   margin-top: 2px;
   font-size: 11.5px;
-  color: var(--muted);
+  color: var(--logs-muted, #94a3b8);
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
 }
 
 #logs li .log-meta b {
-  color: var(--muted-2);
+  color: var(--logs-strong, #e2e8f0);
   font-weight: 500;
 }
 
 #logs li::marker {
-  color: #3d4d44;
+  color: var(--logs-marker, #475569);
 }
 
 #logs li .step {
-  color: #3ecf8e;
+  color: var(--logs-step, #4ade80);
   font-weight: 600;
 }
 
 #logs li.error {
-  color: #f28b82;
+  color: var(--logs-error, #fca5a5);
 }
 
 #logs li.empty {
   list-style: none;
   margin-left: -22px;
-  color: #5c6b62;
+  color: var(--logs-empty, #94a3b8);
 }
 
 .existing-panel {
@@ -2645,12 +2651,17 @@ details.ddns-sub > summary.ddns-sub-head:hover {
     gap: 10px;
   }
 
-  /* 顶栏：标题隐藏 + 状态文字隐藏（保留圆点），给操作腾出空间 */
+  /* 顶栏：标题隐藏 + 状态文字收敛为圆点（保留 title/aria-label 全文），给操作腾出空间 */
   .topbar-title {
     display: none;
   }
   .topbar-actions .status-strip .status-value {
-    display: none;
+    font-size: 0;
+    gap: 0;
+    width: 10px;
+    justify-content: center;
+    overflow: hidden;
+    color: transparent;
   }
 
   /* 侧栏已在 ≤720px 转为底部导航条，此处仅做细调 */
@@ -3275,10 +3286,9 @@ body {
   letter-spacing: 0.01em;
 }
 
-/* 卡片统一：白底细边 + 轻阴影 */
+/* 卡片统一：白底细边 + 轻阴影（.logs-panel 保持深色日志底，不参与白卡片） */
 .sidebar,
 .apps-panel,
-.logs-panel,
 .existing-panel,
 .quick-start,
 .summary-panel,
@@ -3379,7 +3389,7 @@ body {
   width: 16px;
   height: 16px;
   margin: -8px 0 0 -8px;
-  border: 2px solid currentColor;
+  border: 2px solid var(--accent-strong, var(--accent));
   border-top-color: transparent;
   border-radius: 50%;
   animation: spin 0.7s linear infinite;
@@ -4104,6 +4114,7 @@ tbody tr {
   gap: 6px;
 }
 .perf-line-row {
+  --perf-opacity: 0.8;
   display: grid;
   grid-template-columns: 110px 1fr 64px;
   align-items: center;
@@ -4111,6 +4122,7 @@ tbody tr {
   padding: 6px 0;
   font-family: var(--font-mono);
   font-size: 12px;
+  color: var(--accent);
 }
 .perf-line-name {
   color: var(--text);
@@ -4120,9 +4132,21 @@ tbody tr {
   white-space: nowrap;
 }
 .perf-line-svg-wrap {
+  position: relative;
   width: 100%;
   height: 28px;
   overflow: hidden;
+}
+.perf-line-y-max {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  z-index: 1;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--muted);
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
 }
 .perf-line-svg {
   width: 100%;
@@ -4135,13 +4159,15 @@ tbody tr {
   stroke-width: 1.5;
   stroke-linejoin: round;
   stroke-linecap: round;
-  opacity: 0.7;
-  transition: opacity 0.2s;
+  vector-effect: non-scaling-stroke;
+  opacity: 1;
+  stroke-opacity: calc(var(--perf-opacity, 0.8) * 0.85);
+  transition: stroke-opacity 0.2s;
 }
-.perf-line-row:hover .perf-line-svg polyline { opacity: 1; }
+.perf-line-row:hover .perf-line-svg polyline { stroke-opacity: var(--perf-opacity, 1); }
 .perf-line-row.has-error .perf-line-svg polyline {
   stroke: var(--danger);
-  opacity: 1;
+  stroke-opacity: 1;
 }
 .perf-line-last {
   text-align: right;
@@ -4154,9 +4180,27 @@ tbody tr {
 .perf-line-svg polyline.perf-line-fail {
   stroke: var(--danger);
   opacity: 1;
+  stroke-opacity: 1;
+  vector-effect: non-scaling-stroke;
 }
 .perf-line-svg circle.perf-line-fail-dot {
   fill: var(--danger);
+}
+.perf-hit-layer {
+  cursor: crosshair;
+  pointer-events: all;
+}
+/* 屏幕阅读器专用：独立于 aria-hidden 图形的文字摘要 */
+.sr-only {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* ---------- 看板式应用卡片网格（2×4） ---------- */
@@ -4678,8 +4722,16 @@ tbody tr {
   .topbar-actions .status-strip { gap: 2px; }
   .topbar-actions .status-strip .status-item { padding: 4px; }
   .topbar-actions .status-strip .status-label { display: none; }
-  .topbar-actions .status-strip .status-value { display: none; }
-  .topbar-actions .status-strip .status-dot { width: 6px; height: 6px; }
+  /* 状态文字收敛为圆点：保留 ::before 状态点与 title/aria-label 全文 */
+  .topbar-actions .status-strip .status-value {
+    font-size: 0;
+    gap: 0;
+    width: 10px;
+    justify-content: center;
+    overflow: hidden;
+    color: transparent;
+  }
+  .topbar-actions .status-strip .status-value::before { width: 8px; height: 8px; flex-shrink: 0; }
 
   /* 健康度仪表盘：单列堆叠，间距紧凑 */
   .health-dashboard { grid-template-columns: 1fr; gap: 18px; padding: 20px 18px; }
@@ -7019,4 +7071,81 @@ tbody tr {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* ============ 前端审查甲/乙批补充样式 ============ */
+
+/* 应用卡片批量选中高亮 */
+.app-card.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-border, var(--accent-soft)), var(--shadow-sm);
+}
+.app-card-status-badge.building {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+/* 重测进行中按钮 */
+.app-card-retest:disabled,
+.app-card-retest[disabled] {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+/* 表单行内校验错误 */
+input[aria-invalid="true"],
+select[aria-invalid="true"],
+textarea[aria-invalid="true"] {
+  border-color: var(--danger) !important;
+}
+.hint[role="alert"]:not([hidden]) {
+  color: var(--danger);
+  display: block;
+  margin-top: 4px;
+}
+
+/* 健康度摘要错误态 */
+.health-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 16px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.health-error[hidden] { display: none; }
+
+/* 待处理条分项计数 */
+.pending-banner-breakdown {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: 6px;
+  color: var(--muted-2);
+  font-size: 11.5px;
+}
+.pending-banner-breakdown .pending-breakdown-item {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--text);
+}
+
+/* 批量栏隐藏项提示 */
+.app-batch-hidden-note {
+  color: var(--warning);
+  font-size: 11.5px;
+}
+#batch-clear-hidden {
+  flex-shrink: 0;
+}
+
+/* 性能图错误/加载态 */
+.perf-line-chart .perf-retry {
+  margin-left: 8px;
 }

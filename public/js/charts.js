@@ -1,12 +1,14 @@
 // 性能图：单应用一行折线（6 app 颜色不同透明度区分）
 // 主题色全部走 CSS 变量，6 条折线用 var(--accent) 不同透明度叠加（异常=红）。
 // G7：样本坐标映射 / 悬停与点按 tooltip / 首尾时间刻度 / 失败标记与图例 / 可用率模式 / CSV 导出。
-import { escapeHtml } from './ui.js';
+import { escapeHtml, refreshIcons } from './ui.js';
 
 const SPARK_W = 240;
 const SPARK_H = 28;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+// 命中圆预算：小序列保留逐点透明圆（兼容旧交互/读屏），大序列改由容器按最近样本计算，避免 DOM 节点爆炸
+const MAX_HIT_CIRCLES = 120;
 
 function finiteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
@@ -221,9 +223,22 @@ export function showPerfTooltip(container, sample, opts = {}) {
       }
     }
     if (left !== undefined && tip.style) {
+      // 依据视口钳制，避免贴近右/下边缘时溢出不可见
+      const viewportW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
+      const viewportH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+      const tipW = Number(tip.offsetWidth) || 0;
+      const tipH = Number(tip.offsetHeight) || 0;
+      let clampedLeft = left;
+      let clampedTop = Math.max(8, (Number.isFinite(top) ? top : 0) - 8);
+      if (viewportW > 0 && tipW > 0) {
+        clampedLeft = Math.min(Math.max(8, clampedLeft - tipW / 2), viewportW - tipW - 8);
+      }
+      if (viewportH > 0 && tipH > 0 && clampedTop + tipH > viewportH - 8) {
+        clampedTop = Math.max(8, viewportH - tipH - 8);
+      }
       tip.style.position = 'fixed';
-      tip.style.left = `${Math.round(left)}px`;
-      tip.style.top = `${Math.max(8, Math.round(Number.isFinite(top) ? top : 0) - 8)}px`;
+      tip.style.left = `${Math.round(clampedLeft)}px`;
+      tip.style.top = `${Math.round(clampedTop)}px`;
     }
   }
   return tip;
@@ -235,6 +250,28 @@ export function hidePerfTooltip(container) {
   tip.hidden = true;
   if (tip.classList && typeof tip.classList.remove === 'function') tip.classList.remove('visible');
   return tip;
+}
+
+function nearestSampleForEvent(container, target, clientX) {
+  if (!target || typeof target.closest !== 'function') return null;
+  const row = target.closest('.perf-line-row');
+  if (!row) return null;
+  const rows = container.__edgelinkPerfRows;
+  const appId = row.dataset ? row.dataset.appId : row.getAttribute('data-app-id');
+  const points = rows && appId ? rows[appId] : null;
+  if (!Array.isArray(points) || points.length === 0) return null;
+  const wrap =
+    (typeof target.closest === 'function' ? target.closest('.perf-line-svg-wrap') : null) ||
+    (typeof row.querySelector === 'function' ? row.querySelector('.perf-line-svg-wrap') : null);
+  let ratio = 0.5;
+  if (wrap && typeof wrap.getBoundingClientRect === 'function' && Number.isFinite(clientX)) {
+    const rect = wrap.getBoundingClientRect();
+    if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.width) && rect.width > 0) {
+      ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    }
+  }
+  const idx = points.length === 1 ? 0 : Math.round(ratio * (points.length - 1));
+  return { sample: points[idx], target: wrap || row, index: idx };
 }
 
 function bindPerfChartInteractions(container) {
@@ -251,18 +288,34 @@ function bindPerfChartInteractions(container) {
     const sample = sampleFromHit(hit);
     showPerfTooltip(container, sample, { target: hit, event, position: true });
   });
+  // 大序列：无逐点命中圆，按鼠标横坐标映射最近样本
+  container.addEventListener('mousemove', (event) => {
+    const target = event && event.target;
+    if (findSampleHit(target)) return;
+    const found = nearestSampleForEvent(container, target, event && event.clientX);
+    if (!found) return;
+    showPerfTooltip(container, found.sample, { target: found.target, event, position: true });
+  });
   container.addEventListener('mouseout', (event) => {
     if (isPinned()) return;
     const related = event && event.relatedTarget;
     if (related && findSampleHit(related)) return;
+    if (related && typeof related.closest === 'function' && related.closest('.perf-line-row')) return;
     hidePerfTooltip(container);
   });
   // 移动端点按：点击样本显示并固定；点击非样本区域关闭
   container.addEventListener('click', (event) => {
-    const hit = findSampleHit(event && event.target);
+    const target = event && event.target;
+    const hit = findSampleHit(target);
     if (!hit) {
-      setPinned(false);
-      hidePerfTooltip(container);
+      const found = nearestSampleForEvent(container, target, event && event.clientX);
+      if (found) {
+        showPerfTooltip(container, found.sample, { target: found.target, event, position: true });
+        setPinned(true);
+      } else {
+        setPinned(false);
+        hidePerfTooltip(container);
+      }
       return;
     }
     const sample = sampleFromHit(hit);
@@ -279,7 +332,7 @@ export function buildSparkline(points, opts = {}) {
   const h = opts.height || SPARK_H;
   const list = Array.isArray(points) ? points : [];
   if (list.length === 0) {
-    return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"></svg>`;
+    return `<svg class="perf-line-svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" preserveAspectRatio="none" aria-hidden="true"></svg>`;
   }
   const mode = opts.mode === 'uptime' ? 'uptime' : 'latency';
   const coords = sampleCoords(list, w, h);
@@ -315,9 +368,10 @@ export function buildSparkline(points, opts = {}) {
         `<circle class="perf-line-fail-dot" cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="2" fill="var(--danger)"/>`,
     )
     .join('');
-  // 透明命中点：携带样本数据，tooltip 与键盘/读屏 aria-label 均在这里输出
+  // 透明命中点：小序列逐个输出（携带样本数据与 aria-label）；大序列不输出，改由容器按最近样本计算
   const hitRadius = opts.hitRadius || 6;
-  const hits = coords
+  const usePointHits = list.length <= MAX_HIT_CIRCLES;
+  const hits = !usePointHits ? '' : coords
     .map((c, idx) => {
       const sample = {
         t: c.t === null ? '' : c.t,
@@ -337,11 +391,15 @@ export function buildSparkline(points, opts = {}) {
       );
     })
     .join('');
+  const hitLayer = usePointHits
+    ? ''
+    : `<rect class="perf-hit-layer" x="0" y="0" width="${w}" height="${h}" fill="transparent"/>`;
   return (
-    `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">` +
+    `<svg class="perf-line-svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" preserveAspectRatio="none" aria-hidden="true">` +
     `<polyline ${dotAttrs} fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" points="${pts}"/>` +
     failLines +
     failDots +
+    hitLayer +
     hits +
     '</svg>'
   );
@@ -383,6 +441,7 @@ export function renderPerfLineChart(container, series, appsMeta = {}, opts = {})
   const keys = Object.keys(series || {}).filter((k) => k.endsWith(':cdn'));
   if (keys.length === 0) {
     container.innerHTML = '<div class="empty-state"><i data-lucide="activity"></i><span>暂无历史数据，多次「连通自检」后自动累计。</span></div>';
+    refreshIcons();
     return;
   }
   // 收集所有应用（去重 appId），保持顺序
@@ -405,6 +464,9 @@ export function renderPerfLineChart(container, series, appsMeta = {}, opts = {})
     '<span class="perf-legend-item"><span class="perf-legend-dot fail"></span>失败样本</span>' +
     `<span class="perf-legend-item perf-legend-mode">${escapeHtml(modeLabel)}</span>` +
     '</div>';
+  // 按容器实测宽度生成 viewBox（避免固定 240 在宽屏被拉伸/裁切）；无测量时回退 240 兼容旧测试
+  const measuredWidth = Number(container.clientWidth);
+  const chartWidth = Number.isFinite(measuredWidth) && measuredWidth > 0 ? Math.max(SPARK_W, Math.round(measuredWidth)) : SPARK_W;
   const rows = apps.map((a, idx) => {
     const meta = appsMeta[a.appId] || { name: a.appId.slice(0, 8) };
     const metaName = typeof meta.name === 'string' && meta.name ? meta.name : a.appId;
@@ -424,21 +486,27 @@ export function renderPerfLineChart(container, series, appsMeta = {}, opts = {})
             : '失败'
         : `${escapeHtml(lastLat)}ms`;
     const opacity = APP_OPACITIES[idx % APP_OPACITIES.length];
+    const maxLat = a.points.reduce((m, p) => Math.max(m, p && finiteNumber(p.latency) ? p.latency : 0), 0);
+    const yMax = mode === 'uptime' ? '100%' : `${Math.max(1, Math.round(maxLat))}ms`;
+    const srSummary = `${metaName}，可用率 ${uptimeText}，共 ${a.points.length} 个样本，最近${lastFailed ? '失败' : '正常'}`;
     return `
-      <div class="perf-line-row${lastFailed ? ' has-error' : ''}" style="color: var(--accent); opacity: ${opacity}" data-app-id="${escapeHtml(a.appId)}" data-uptime="${escapeHtml(uptime === null ? '' : String(uptime))}">
-        <span class="perf-line-name" style="color: var(--text); opacity: 1" title="${escapeHtml(metaName)}">${escapeHtml(metaName)}</span>
+      <div class="perf-line-row${lastFailed ? ' has-error' : ''}" style="--perf-opacity: ${opacity}" data-app-id="${escapeHtml(a.appId)}" data-uptime="${escapeHtml(uptime === null ? '' : String(uptime))}">
+        <span class="perf-line-name" title="${escapeHtml(metaName)}">${escapeHtml(metaName)}</span>
         <span class="perf-line-main">
-          <span class="perf-line-svg-wrap">${buildSparkline(a.points, { width: 240, height: 28, className: 'perf-line-svg-path', mode })}</span>
+          <span class="perf-line-svg-wrap"><span class="perf-line-y-max" aria-hidden="true">${escapeHtml(yMax)}</span>${buildSparkline(a.points, { width: chartWidth, height: 28, className: 'perf-line-svg-path', mode })}</span>
           ${renderTicks(a.points, { rangeMs: opts.rangeMs })}
         </span>
         <span class="perf-line-metrics">
           <span class="perf-line-uptime" title="${escapeHtml(uptimeTitle)}">可用率 ${escapeHtml(uptimeText)}</span>
-          <span class="perf-line-last" style="color: var(--muted); opacity: 1">${lastText}</span>
+          <span class="perf-line-last">${lastText}</span>
         </span>
+        <span class="sr-only">${escapeHtml(srSummary)}</span>
       </div>`;
   });
   container.innerHTML = legend + `<div class="perf-line-rows">${rows.join('')}</div>`;
+  container.__edgelinkPerfRows = Object.fromEntries(apps.map((a) => [a.appId, a.points]));
   bindPerfChartInteractions(container);
+  refreshIcons();
 }
 
 /* 旧接口保留：renderSparklines（不再被 main.js 调用，但保留以防外部使用） */

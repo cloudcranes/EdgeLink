@@ -1,6 +1,6 @@
 import { api, getToken, setToken } from './api.js';
 import { normalizeDiff, showDiffModal } from './diff-ui.js';
-import { addOrUpdateApp, applyBatchPatch, applyPreset, batchDeleteSelected, batchDeploySelected, batchExportSelected, batchRecheckSelected, closeAppDetailModal, closeDrawer, closeImportModal, closeQrModal, confirmImportApp, deleteApp, deployApps, editApp, exportAppFile, findPreset, handleDiagnoseAction, initAppCardKeyboard, initTemplatesModal, loadAppHistory, loadPresets, openAppDetailModal, openDrawer, openImportModal, recheckApp, refreshImportPreview, renderApps, runAppDiagnose, runAppHealth, saveTemplateFromForm, setAppSelected, setVisibleAppsSelection, showQrModal, syncBatchPatchValueOptions, toggleGroupCollapsed } from './apps.js';
+import { addOrUpdateApp, applyBatchPatch, applyPreset, batchDeleteSelected, batchDeploySelected, batchExportSelected, batchRecheckSelected, clearHiddenSelectedApps, closeAppDetailModal, closeDrawer, closeImportModal, closeQrModal, confirmImportApp, deleteApp, deployApps, editApp, exportAppFile, findPreset, handleDiagnoseAction, initAppCardKeyboard, initTemplatesModal, loadAppHistory, loadPresets, openAppDetailModal, openDrawer, openImportModal, recheckApp, refreshImportPreview, renderApps, runAppDiagnose, runAppHealth, saveTemplateFromForm, setAppSelected, setVisibleAppsSelection, showQrModal, syncBatchPatchValueOptions, toggleGroupCollapsed } from './apps.js';
 import { exportPerfCsv, renderPerfLineChart } from './charts.js';
 import { initCertsUI, openCertsModal, refreshCertsStatus } from './certs-ui.js';
 import { initCommandPalette } from './command-palette.js';
@@ -527,6 +527,19 @@ function bindEvents() {
   document.getElementById('esa-load-sites').addEventListener('click', loadSites);
   document.getElementById('clear-logs').addEventListener('click', clearLogs);
   document.getElementById('refresh-status')?.addEventListener('click', refreshStatus);
+  document.getElementById('health-retry')?.addEventListener('click', () => {
+    refreshSummary();
+  });
+  document.getElementById('batch-clear-hidden')?.addEventListener('click', () => {
+    clearHiddenSelectedApps();
+  });
+  // 性能图错误态内的重试按钮（容器每次重绘 innerHTML，使用事件委托）
+  document.getElementById('perf-line-chart')?.addEventListener('click', (event) => {
+    const target = event.target;
+    if (target && typeof target.closest === 'function' && target.closest('#perf-retry')) {
+      refreshPerf();
+    }
+  });
   document.getElementById('esa-site-select').addEventListener('change', (event) => {
     document.getElementById('esa-site-id').value = event.target.value;
   });
@@ -561,19 +574,8 @@ function bindEvents() {
       const action = cardAction.dataset.cardAction;
       const id = cardAction.dataset.id;
       if (action === 'retest') {
-        // 直接调重试 API（保留旧 render 状态避免闪烁）
-        try {
-          const r = await api.appRecheck(id);
-          if (r.ok) {
-            showToast(`已重新探测：${id}`, 'ok');
-            renderApps();
-            refreshSummary().catch(() => {});
-          } else {
-            showToast(r.error || '重试失败', 'err');
-          }
-        } catch (error) {
-          showToast(`重试失败：${error.message}`, 'err');
-        }
+        // 统一走 apps.recheckApp：置检测中并禁用按钮 → 轮询状态 → 按应用名提示；内部会调用 refreshSummary 刷新摘要
+        recheckApp(id);
       } else if (action === 'menu') {
         // 打开抽屉（含所有操作）
         openAppDetailModal(id);
@@ -744,6 +746,10 @@ function bindEvents() {
   document.getElementById('pending-banner-action').addEventListener('click', async (event) => {
     const btn = event.currentTarget;
     const mode = btn.dataset.mode;
+    if (mode === 'refresh-summary') {
+      await refreshSummary();
+      return;
+    }
     if (mode === 'fix-cname' || mode === 'fix-cname-retry') {
       btn.disabled = true;
       const setProgress = (done, total, current) => {
@@ -869,6 +875,13 @@ function bindEvents() {
       appendLog('导出性能数据', 'error', message);
       showToast(`导出 CSV 失败：${message}`, 'err');
     }
+  });
+  // 待处理条独立 CNAME 修复入口：复用主按钮的 fix-cname 分支
+  document.getElementById('pending-cname-action')?.addEventListener('click', () => {
+    const mainBtn = document.getElementById('pending-banner-action');
+    if (!mainBtn) return;
+    mainBtn.dataset.mode = 'fix-cname';
+    mainBtn.click();
   });
   document.getElementById('existing-refresh').addEventListener('click', loadExistingRules);
   document.getElementById('existing-enable-all').addEventListener('click', enableAllEsa);
@@ -1307,11 +1320,12 @@ function startAutoRefresh() {
       return;
     }
     const route = (location.hash.replace(/^#\/?/, '') || 'overview').split('?')[0];
+    // 顶栏连接状态在所有路由都静默刷新（不切换按钮 loading）
+    refreshStatus({ silent: true });
     if (route === 'overview') {
       refreshSummary();
       refreshAlerts();
       refreshDdns();
-      refreshStatus();
       refreshPerf();
     }
   };
@@ -1346,13 +1360,28 @@ window.__perfSetRange = (range) => {
 async function refreshPerf() {
   if (perfBusy) return;
   perfBusy = true;
+  const container = document.getElementById('perf-line-chart');
   try {
-    const [health, history] = await Promise.all([
-      api.appHealth().catch(() => ({ results: [] })),
-      fetch('/api/health/history', { headers: { 'X-Panel-Token': getToken() } })
-        .then((r) => r.json())
-        .catch(() => ({ series: {} })),
+    // 首次加载显示加载态；已有图表时静默刷新，避免每 60s 闪一下
+    if (container && container.dataset && container.dataset.perfLoaded !== 'true') {
+      container.innerHTML = '<div class="empty-state perf-loading"><i data-lucide="loader-circle"></i><span>加载中…</span></div>';
+      refreshIcons();
+    }
+    const [healthRes, historyRes] = await Promise.allSettled([
+      api.appHealth(),
+      api.fetchHealthHistory(),
     ]);
+    if (historyRes.status === 'rejected') {
+      const message = historyRes.reason && historyRes.reason.message ? historyRes.reason.message : String(historyRes.reason || '未知错误');
+      if (container) {
+        container.innerHTML = `<div class="empty-state error-state"><i data-lucide="alert-triangle"></i><span>性能历史加载失败：${escapeHtml(message)}</span><button id="perf-retry" class="btn btn-ghost btn-sm perf-retry" type="button"><i data-lucide="refresh-cw"></i><span>重试</span></button></div>`;
+        if (container.dataset) container.dataset.perfLoaded = 'false';
+        refreshIcons();
+      }
+      return;
+    }
+    const health = healthRes.status === 'fulfilled' && healthRes.value ? healthRes.value : { results: [], statuses: [] };
+    const history = historyRes.value || { series: {} };
     // 探测结果已由服务端回写并落盘：同步内存状态，概览异常条/健康率/应用卡即时更新
     if (applyAppStatuses(health.statuses)) {
       renderApps();
@@ -1372,14 +1401,26 @@ async function refreshPerf() {
     for (const r of health.results || []) {
       meta[r.id] = { name: r.name };
     }
+    // 补全健康探测暂无结果的应用名（配置内存中的名称）
+    for (const app of state.config?.apps || []) {
+      if (app && app.id && !meta[app.id]) meta[app.id] = { name: app.name || app.prefix || app.id };
+    }
     lastPerfSeries = filteredSeries;
     lastPerfMeta = meta;
-    renderPerfLineChart(document.getElementById('perf-line-chart'), filteredSeries, meta, {
+    renderPerfLineChart(container, filteredSeries, meta, {
       mode: perfMode,
       rangeMs: perfRangeMs,
       range: perfRange,
       now: nowMs,
     });
+    if (container && container.dataset) container.dataset.perfLoaded = 'true';
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    if (container) {
+      container.innerHTML = `<div class="empty-state error-state"><i data-lucide="alert-triangle"></i><span>性能历史加载失败：${escapeHtml(message)}</span><button id="perf-retry" class="btn btn-ghost btn-sm perf-retry" type="button"><i data-lucide="refresh-cw"></i><span>重试</span></button></div>`;
+      if (container.dataset) container.dataset.perfLoaded = 'false';
+      refreshIcons();
+    }
   } finally {
     perfBusy = false;
   }

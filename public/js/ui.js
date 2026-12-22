@@ -180,6 +180,63 @@ export function showToast(message, type = 'ok', opts = {}) {
 
 let confirmState = null; // { finish } 当前活动弹窗的结束函数
 
+// 轻量对话框栈：仅栈顶响应 Esc/Tab/Enter，关闭后回收栈项
+const dialogStack = [];
+
+function isTopDialog(token) {
+  return dialogStack.length > 0 && dialogStack[dialogStack.length - 1] === token;
+}
+
+function popDialog(token) {
+  const idx = dialogStack.lastIndexOf(token);
+  if (idx >= 0) dialogStack.splice(idx, 1);
+}
+
+function focusableIn(modal) {
+  if (!modal || typeof modal.querySelectorAll !== 'function') return [];
+  let list = [];
+  try {
+    list = Array.from(
+      modal.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ) || [],
+    );
+  } catch {
+    list = [];
+  }
+  return list.filter((el) => el && el.hidden !== true && !(el.classList && typeof el.classList.contains === 'function' && el.classList.contains('hidden')));
+}
+
+function trapTab(event, modal) {
+  if (!event || event.key !== 'Tab') return;
+  const items = focusableIn(modal);
+  if (items.length === 0) return;
+  const current = typeof document !== 'undefined' ? document.activeElement : null;
+  let idx = items.indexOf(current);
+  if (idx === -1) idx = event.shiftKey ? 0 : items.length - 1;
+  const nextIdx = event.shiftKey ? (idx - 1 + items.length) % items.length : (idx + 1) % items.length;
+  if (typeof event.preventDefault === 'function') event.preventDefault();
+  const next = items[nextIdx];
+  if (next && typeof next.focus === 'function') next.focus();
+}
+
+function focusTargets(target, button) {
+  if (!button || !target) return false;
+  if (target === button) return true;
+  if (typeof button.contains === 'function' && button.contains(target)) return true;
+  return false;
+}
+
+function restoreFocus(previousFocus) {
+  if (!previousFocus || typeof previousFocus.focus !== 'function') return;
+  if (previousFocus.isConnected === false) return;
+  try {
+    previousFocus.focus();
+  } catch {
+    // 焦点归还失败不影响关闭
+  }
+}
+
 function getConfirmModal() {
   return document.getElementById('confirm-modal');
 }
@@ -211,6 +268,7 @@ export function confirmDialog({ title = '确认操作', message = '', okLabel = 
   }
   // 关闭上一个未决弹窗（旧 confirm 取消 = false；旧 prompt 取消 = null）
   supersedeDialog(false);
+  const previousFocus = typeof document !== 'undefined' ? document.activeElement : null;
   document.getElementById('confirm-title').innerHTML = `<i data-lucide="${danger ? 'triangle-alert' : 'help-circle'}"></i>${escapeHtml(title)}`;
   const body = document.getElementById('confirm-body');
   body.textContent = message;
@@ -240,12 +298,14 @@ export function confirmDialog({ title = '确认操作', message = '', okLabel = 
 
   return new Promise((resolve) => {
     let settled = false;
+    const token = { modal };
     function cleanup() {
       okBtn.onclick = null;
       cancelBtn.onclick = null;
       closeBtn.onclick = null;
       modal.onclick = null;
       document.removeEventListener('keydown', onKey);
+      popDialog(token);
       if (confirmState && confirmState.finish === finish) confirmState = null;
       if (checkboxRow) {
         checkboxRow.remove();
@@ -257,6 +317,7 @@ export function confirmDialog({ title = '确认操作', message = '', okLabel = 
       const checked = checkboxInput ? checkboxInput.checked === true : false;
       modal.classList.add('hidden');
       cleanup();
+      restoreFocus(previousFocus);
       if (checkbox) {
         resolve({ confirmed: value, checked });
       } else {
@@ -264,8 +325,21 @@ export function confirmDialog({ title = '确认操作', message = '', okLabel = 
       }
     }
     function onKey(event) {
-      if (event.key === 'Escape') finish(null);
-      if (event.key === 'Enter') finish(true);
+      if (!event || !isTopDialog(token)) return;
+      if (event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        finish(null);
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapTab(event, modal);
+        return;
+      }
+      // 仅焦点位于确认按钮时 Enter 才确认；取消/关闭/复选框/输入框上的 Enter 不触发
+      if (event.key === 'Enter' && focusTargets(event.target, okBtn)) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        finish(true);
+      }
     }
     // 语义：确认按钮 → true；显式取消按钮 → false；关闭按钮/Esc/点遮罩 → null（一律视为中止）
     okBtn.onclick = () => finish(true);
@@ -274,6 +348,7 @@ export function confirmDialog({ title = '确认操作', message = '', okLabel = 
     modal.onclick = (event) => {
       if (event.target === modal) finish(null);
     };
+    dialogStack.push(token);
     document.addEventListener('keydown', onKey);
     confirmState = { finish };
     okBtn.focus();
@@ -289,6 +364,7 @@ export function promptDialog({ title = '输入', message = '', placeholder = '',
     return Promise.resolve(window.prompt(message || title, initial));
   }
   supersedeDialog(false);
+  const previousFocus = typeof document !== 'undefined' ? document.activeElement : null;
   document.getElementById('confirm-title').innerHTML = `<i data-lucide="key-round"></i>${escapeHtml(title)}`;
   const body = document.getElementById('confirm-body');
   body.textContent = message;
@@ -310,12 +386,14 @@ export function promptDialog({ title = '输入', message = '', placeholder = '',
 
   return new Promise((resolve) => {
     let settled = false;
+    const token = { modal };
     function cleanup() {
       okBtn.onclick = null;
       cancelBtn.onclick = null;
       closeBtn.onclick = null;
       modal.onclick = null;
       document.removeEventListener('keydown', onKey);
+      popDialog(token);
       if (confirmState && confirmState.finish === finish) confirmState = null;
       input.remove();
     }
@@ -324,11 +402,25 @@ export function promptDialog({ title = '输入', message = '', placeholder = '',
       settled = true;
       modal.classList.add('hidden');
       cleanup();
+      restoreFocus(previousFocus);
       resolve(value);
     }
     function onKey(event) {
-      if (event.key === 'Escape') finish(null);
-      if (event.key === 'Enter') finish(input.value.trim());
+      if (!event || !isTopDialog(token)) return;
+      if (event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        finish(null);
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapTab(event, modal);
+        return;
+      }
+      // Enter 仅在输入框或确认按钮上提交；取消/关闭按钮上的 Enter 交由其原生 click 处理
+      if (event.key === 'Enter' && (focusTargets(event.target, input) || focusTargets(event.target, okBtn))) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        finish(input.value.trim());
+      }
     }
     okBtn.onclick = () => finish(input.value.trim());
     cancelBtn.onclick = () => finish(null);
@@ -336,6 +428,7 @@ export function promptDialog({ title = '输入', message = '', placeholder = '',
     modal.onclick = (event) => {
       if (event.target === modal) finish(null);
     };
+    dialogStack.push(token);
     document.addEventListener('keydown', onKey);
     confirmState = { finish };
     input.focus();

@@ -452,21 +452,26 @@ export async function deleteEsaRecord(recordId, domain) {
       return;
     }
     const plan = dry.willRemove || {};
-    // 2) 询问是否连带删除 DDNS CNAME（三态：true=连带删除，false=只删 ESA，null=取消）
+    // 2) 确认删除：取消安全；默认仅删 ESA；只有显式勾选「同时删除 Lucky DDNS CNAME」才连带 purge
     let purgeDdns = false;
     if (plan.ddnsSub) {
-      const choice = await confirmDialog({
+      const result = await confirmDialog({
         title: '删除 ESA 加速域名',
-        message: `将删除 ESA 加速域名 ${plan.name}，并可连带删除 Lucky DDNS 中的 CNAME 记录「${plan.ddnsSub}」\n\n「连带删除」= 一并删除（域名将完全不可访问）\n「只删 ESA」= 仅删除 ESA 加速域名（DNS CNAME 保留，解析仍在但不走 ESA）`,
-        okLabel: '连带删除',
-        cancelLabel: '只删 ESA',
+        message: `将删除 ESA 加速域名 ${plan.name}。\n\n默认仅删除 ESA 加速域名（DNS CNAME 保留，解析仍在但不走 ESA）。\n如勾选下方选项，将同时删除 Lucky DDNS 中的 CNAME 记录「${plan.ddnsSub}」，域名将完全不可访问。`,
+        okLabel: '删除 ESA',
+        cancelLabel: '取消',
         danger: true,
+        checkbox: {
+          label: `同时删除 Lucky DDNS CNAME 记录「${plan.ddnsSub}」（域名将完全不可访问）`,
+          checked: false,
+        },
       });
-      if (choice === null) {
+      const confirmed = typeof result === 'object' && result !== null ? result.confirmed === true : result === true;
+      if (!confirmed) {
         appendLog('删除 ESA', 'warn', `用户取消：${domain}`);
         return;
       }
-      purgeDdns = choice === true;
+      purgeDdns = typeof result === 'object' && result !== null ? result.checked === true : false;
     } else {
       const ok = await confirmDialog({
         title: '删除 ESA 加速域名',

@@ -7,17 +7,93 @@ const $ = (id) => document.getElementById(id);
 const APP_PREFIX_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const LEGACY_APP_FIELD_NAMES = ['externalDomain', 'originDomain', 'originHostHeader'];
 
-// 表单内前缀错误提示（纯文本 textContent，避免动态内容注入 HTML）
-function setPrefixFieldError(message) {
-  const el = $('app-prefix-error');
-  if (!el) return;
+// 表单字段与行内错误节点（纯文本 textContent，避免动态内容注入 HTML）
+const APP_FORM_FIELDS = [
+  ['app-prefix', 'app-prefix-error'],
+  ['app-target', 'app-target-error'],
+  ['app-custom-domain', 'app-custom-domain-error'],
+  ['app-path-prefix', 'app-path-prefix-error'],
+];
+
+function setFieldError(fieldId, errorId, message) {
+  const input = $(fieldId);
+  const el = $(errorId);
   if (message) {
-    el.textContent = String(message);
-    el.hidden = false;
+    if (el) {
+      el.textContent = String(message);
+      el.hidden = false;
+    }
+    if (input && typeof input.setAttribute === 'function') input.setAttribute('aria-invalid', 'true');
   } else {
-    el.textContent = '';
-    el.hidden = true;
+    if (el) {
+      el.textContent = '';
+      el.hidden = true;
+    }
+    if (input && typeof input.removeAttribute === 'function') input.removeAttribute('aria-invalid');
   }
+}
+
+// 兼容旧调用：仅设置前缀字段错误
+function setPrefixFieldError(message) {
+  setFieldError('app-prefix', 'app-prefix-error', message);
+}
+
+function clearAppFormErrors() {
+  for (const [fieldId, errorId] of APP_FORM_FIELDS) setFieldError(fieldId, errorId, '');
+}
+
+function closestDetails(node) {
+  if (!node) return null;
+  const isDetails = String(node.tagName || '').toUpperCase() === 'DETAILS';
+  let current = isDetails ? node.parentElement || node.parentNode || null : node;
+  if (!current) return null;
+  if (typeof current.closest === 'function') {
+    try {
+      const found = current.closest('details');
+      if (found && found !== node) return found;
+    } catch {
+      // 忽略异常选择器/非 DOM 节点
+    }
+  }
+  while (current) {
+    if (String(current.tagName || '').toUpperCase() === 'DETAILS') return current;
+    current = current.parentElement || current.parentNode || null;
+  }
+  return null;
+}
+
+function focusFirstInvalid(fieldIds) {
+  for (const id of fieldIds) {
+    if (!id) continue;
+    const input = $(id);
+    if (!input || typeof input.focus !== 'function') continue;
+    // 自定义域名/路径前缀位于折叠的 <details> 内：先展开再聚焦，保证行内错误可见
+    let details = closestDetails(input);
+    const seen = new Set();
+    while (details && !seen.has(details)) {
+      seen.add(details);
+      if (details.open !== true) details.open = true;
+      details = closestDetails(details);
+    }
+    input.focus();
+    if (typeof input.scrollIntoView === 'function') {
+      try {
+        input.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      } catch {
+        try { input.scrollIntoView(); } catch { /* 忽略滚动失败 */ }
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function reportFieldError({ fieldIds, errorId, message, step = '添加应用', context = null }) {
+  const fieldId = Array.isArray(fieldIds) ? fieldIds[0] : fieldIds;
+  setFieldError(fieldId, errorId, message);
+  appendLog(step, 'error', message, context);
+  showToast(message, 'err');
+  focusFirstInvalid(fieldIds);
 }
 
 // 编辑 legacy 应用时显示只读历史字段提示（不自动迁移；迁移需用户显式填写自定义域名）
@@ -42,7 +118,7 @@ function renderLegacyFieldHint(app) {
 }
 
 function clearAppFormHints() {
-  setPrefixFieldError('');
+  clearAppFormErrors();
   const legacyHint = $('app-legacy-hint');
   if (legacyHint) {
     legacyHint.textContent = '';
@@ -110,6 +186,8 @@ const APP_STATUS_ICON = { live: 'check-circle-2', building: 'loader-circle', fai
 // 批量操作：选中集合与分组折叠状态（模块级，跨 renderApps 保留）
 const selectedAppIds = new Set();
 const collapsedGroups = new Set();
+// 重测进行中的应用 id：期间禁用卡片重测按钮并显示「检测中…」
+const recheckingAppIds = new Set();
 const UNGROUPED_GROUP = '未分组';
 const BATCH_PATCH_LABELS = { group: '分组', luckyEnabled: 'Lucky 反代', esaEnabled: 'ESA 加速', webAuth: '网页认证' };
 // 部署进行中标记（所有部署入口共享）与当前未决预演弹窗
@@ -143,6 +221,16 @@ function visibleAppsOf() {
   });
 }
 
+// 当前筛选可见且所在分组未折叠的可选应用（全选/取消只作用于这些应用）
+function selectableAppsOf() {
+  return visibleAppsOf().filter((app) => !collapsedGroups.has(groupNameOf(app)));
+}
+
+function hiddenSelectedIds() {
+  const selectable = new Set(selectableAppsOf().map((app) => app.id));
+  return [...selectedAppIds].filter((id) => !selectable.has(id));
+}
+
 // 按配置顺序返回已选应用 id，并清理不存在的 id
 function selectedAppIdsInOrder() {
   const apps = state.config?.apps || [];
@@ -153,7 +241,7 @@ function selectedAppIdsInOrder() {
   return apps.filter((app) => selectedAppIds.has(app.id)).map((app) => app.id);
 }
 
-// 同步批量操作栏：显示/隐藏、已选数量、全选复选框（含半选）状态
+// 同步批量操作栏：显示/隐藏、已选数量、隐藏选中提示、全选复选框（含半选）状态
 function syncBatchUi() {
   const apps = state.config?.apps || [];
   const known = new Set(apps.map((app) => app.id));
@@ -161,17 +249,24 @@ function syncBatchUi() {
     if (!known.has(id)) selectedAppIds.delete(id);
   }
   const count = selectedAppIds.size;
+  const hidden = hiddenSelectedIds();
   const bar = $('app-batch-bar');
   if (bar) bar.hidden = count === 0;
   const countEl = $('app-batch-count');
-  if (countEl) countEl.textContent = `已选 ${count} 个应用`;
-  const visible = visibleAppsOf();
-  const visibleSelected = visible.filter((app) => selectedAppIds.has(app.id)).length;
+  if (countEl) {
+    countEl.textContent = count === 0
+      ? '已选 0 个应用'
+      : `已选 ${count} 个应用${hidden.length > 0 ? `（其中 ${hidden.length} 个在当前筛选或折叠分组外）` : ''}`;
+  }
+  const clearHidden = $('batch-clear-hidden');
+  if (clearHidden) clearHidden.hidden = hidden.length === 0;
+  const selectable = selectableAppsOf();
+  const selectableSelected = selectable.filter((app) => selectedAppIds.has(app.id)).length;
   const selectAll = $('app-select-all');
   if (selectAll) {
-    selectAll.checked = visible.length > 0 && visibleSelected === visible.length;
-    selectAll.indeterminate = visibleSelected > 0 && visibleSelected < visible.length;
-    selectAll.disabled = visible.length === 0;
+    selectAll.checked = selectable.length > 0 && selectableSelected === selectable.length;
+    selectAll.indeterminate = selectableSelected > 0 && selectableSelected < selectable.length;
+    selectAll.disabled = selectable.length === 0;
   }
   syncBatchPatchValueOptions();
 }
@@ -185,8 +280,9 @@ function renderAppCard(app, root, idx) {
   const showDomain = cdn || nas || app.target || '—';
   const statusText = APP_STATUS_TEXT[status] || APP_STATUS_TEXT.pending;
   const selected = selectedAppIds.has(app.id);
+  const rechecking = recheckingAppIds.has(app.id);
   return `
-    <div class="app-card status-${status}${isError ? ' has-error' : ''}" data-app-id="${escapeHtml(app.id)}" style="animation-delay:${idx * 50}ms" role="button" tabindex="0" title="点击查看详情">
+    <div class="app-card status-${status}${isError ? ' has-error' : ''}${selected ? ' is-selected' : ''}" data-app-id="${escapeHtml(app.id)}" style="animation-delay:${idx * 50}ms" role="button" tabindex="0" title="点击查看详情">
       <div class="app-card-head">
         <input class="app-card-select" type="checkbox" data-select-id="${escapeHtml(app.id)}"${selected ? ' checked' : ''} title="选择应用" aria-label="选择应用" />
         <h3 class="app-card-name">
@@ -198,8 +294,8 @@ function renderAppCard(app, root, idx) {
       <div class="app-card-domain" title="${escapeHtml(showDomain)}">${escapeHtml(showDomain)}</div>
       ${app.lastError ? `<div class="app-card-error"><i data-lucide="alert-circle"></i>${escapeHtml(app.lastError)}</div>` : ''}
       <div class="app-card-foot">
-        <button type="button" class="app-card-retest" data-card-action="retest" data-id="${escapeHtml(app.id)}" title="重新探测 cdn 可达性">
-          <i data-lucide="refresh-cw"></i><span>重试</span>
+        <button type="button" class="app-card-retest" data-card-action="retest" data-id="${escapeHtml(app.id)}" title="重新探测 cdn 可达性"${rechecking ? ' disabled' : ''}>
+          <i data-lucide="${rechecking ? 'loader-circle' : 'refresh-cw'}"></i><span>${rechecking ? '检测中…' : '重试'}</span>
         </button>
         <button type="button" class="app-card-menu" data-card-action="menu" data-id="${escapeHtml(app.id)}" title="更多操作" aria-label="更多操作">
           <i data-lucide="more-horizontal"></i>
@@ -261,7 +357,13 @@ export function renderApps() {
       const list = byGroup.get(groupName) || [];
       const collapsed = collapsedGroups.has(groupName);
       const readyCount = list.filter((app) => (app.status || 'pending') === 'live').length;
-      const abnormalCount = list.length - readyCount;
+      // 仅 failed 计入异常；building / pending 单列，避免把检测中/待检测误判为异常
+      const abnormalCount = list.filter((app) => (app.status || 'pending') === 'failed').length;
+      const buildingCount = list.filter((app) => (app.status || 'pending') === 'building').length;
+      const pendingCount = list.filter((app) => !APP_STATUS_TEXT[app.status || 'pending'] || (app.status || 'pending') === 'pending').length;
+      let groupHealthText = `已就绪 ${readyCount} · 异常 ${abnormalCount}`;
+      if (buildingCount > 0) groupHealthText += ` · 检测中 ${buildingCount}`;
+      if (pendingCount > 0) groupHealthText += ` · 待同步 ${pendingCount}`;
       const cardsHtml = list.map((app, idx) => renderAppCard(app, root, idx)).join('');
       return `
         <section class="app-group-section" data-group="${escapeHtml(groupName)}">
@@ -269,7 +371,7 @@ export function renderApps() {
             <i data-lucide="${collapsed ? 'chevron-right' : 'chevron-down'}"></i>
             <span class="app-group-name">${escapeHtml(groupName)}</span>
             <span class="app-group-count">${list.length}</span>
-            <span class="app-group-health">已就绪 ${readyCount} · 异常 ${abnormalCount}</span>
+            <span class="app-group-health">${groupHealthText}</span>
           </button>
           <div class="app-group-cards"${collapsed ? ' hidden' : ''}>${cardsHtml}</div>
         </section>`;
@@ -1041,25 +1143,108 @@ export function initTemplatesModal() {
   return true;
 }
 
-// 重新探测单个应用（命令面板复用；实际探测逻辑仍走 api.appRecheck）
-export async function recheckApp(appId) {
+// 重测轮询默认参数：后端首次探测在 10s 后触发，2s 轮询、最长 60s；测试可注入 sleep/fetchStatuses
+const RECHECK_POLL_INTERVAL_MS = 2000;
+const RECHECK_POLL_MAX_MS = 60000;
+
+function recheckSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function pollRecheckTargets(targetIds, opts = {}) {
+  const ids = Array.isArray(targetIds) ? targetIds.filter(Boolean) : [];
+  if (ids.length === 0) return;
+  const fetchStatuses =
+    typeof opts.fetchStatuses === 'function'
+      ? opts.fetchStatuses
+      : async () => {
+          const data = await api.fetchAppStatuses();
+          return data && Array.isArray(data.items) ? data : { items: data?.statuses || [] };
+        };
+  const sleep = typeof opts.sleep === 'function' ? opts.sleep : recheckSleep;
+  const interval = Number(opts.pollIntervalMs) > 0 ? Number(opts.pollIntervalMs) : RECHECK_POLL_INTERVAL_MS;
+  const maxMs = Number(opts.maxPollMs) >= 0 ? Number(opts.maxPollMs) : RECHECK_POLL_MAX_MS;
+  const started = Date.now();
+  const pending = new Set(ids.map(String));
+  while (pending.size > 0) {
+    if (Date.now() - started >= maxMs) break;
+    await sleep(interval);
+    if (Date.now() - started > maxMs) break;
+    let statuses = [];
+    try {
+      const data = await fetchStatuses();
+      statuses = Array.isArray(data?.items) ? data.items : Array.isArray(data?.statuses) ? data.statuses : [];
+    } catch {
+      break; // 轮询失败：保守退出，保留 building 状态由后端定时器继续推进
+    }
+    const known = new Set((state.config?.apps || []).map((app) => String(app.id)));
+    for (const item of statuses) {
+      if (!item) continue;
+      const itemId = String(item.id ?? item.appId ?? '');
+      if (!pending.has(itemId)) continue;
+      if (item.status && item.status !== 'building') pending.delete(itemId);
+    }
+    if (applyAppStatuses(statuses)) {
+      renderApps();
+      Promise.resolve(refreshSummary()).catch(() => {});
+    }
+    for (const id of [...pending]) if (!known.has(id)) pending.delete(id);
+  }
+}
+
+function toastRecheckResult(label, app, fallbackMessage) {
+  if (app && app.status === 'failed') {
+    const errMsg = app.lastError || fallbackMessage || '重新探测失败';
+    appendLog('重新探测', 'error', `${label}：${errMsg}`);
+    showToast(`${label}：${errMsg}`, 'err');
+    return;
+  }
+  if (app && app.status === 'building') {
+    appendLog('重新探测', 'ok', `${label}：${fallbackMessage}`);
+    showToast(`${label}：探测仍在进行，稍后自动刷新状态`, 'ok');
+    return;
+  }
+  appendLog('重新探测', 'ok', `${label}：${fallbackMessage}`);
+  showToast(`${label}：${fallbackMessage}`, 'ok');
+}
+
+// 重新探测单个应用（命令面板/卡片重试共用；实际探测仍走 api.appRecheck）
+export async function recheckApp(appId, opts = {}) {
   const id = String(appId === undefined || appId === null ? '' : appId);
   if (!id) return null;
   const app = (state.config?.apps || []).find((item) => item && String(item.id) === id) || null;
   const label = app ? app.name || app.prefix || id : id;
+  if (recheckingAppIds.has(id)) return null;
+  recheckingAppIds.add(id);
+  renderApps();
   try {
     const data = await api.appRecheck(id);
+    if (!data || data.ok === false) {
+      const message = data && (data.error || data.message) ? String(data.error || data.message) : '重新探测失败';
+      appendLog('重新探测', 'error', `${label}：${message}`);
+      showToast(`${label}：${message}`, 'err');
+      return data || { ok: false, error: message };
+    }
+    const target = (state.config?.apps || []).find((item) => item && String(item.id) === id);
+    if (target) {
+      target.status = 'building';
+      target.lastError = '';
+    }
     renderApps();
     Promise.resolve(refreshSummary()).catch(() => {});
     const message = data && (data.message || data.msg) ? String(data.message || data.msg) : '已重新探测';
-    appendLog('重新探测', 'ok', `${label}：${message}`);
-    showToast(`${label}：${message}`, 'ok');
+    await pollRecheckTargets([id], opts);
+    const latest = (state.config?.apps || []).find((item) => item && String(item.id) === id) || null;
+    toastRecheckResult(label, latest, message);
     return data;
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
     appendLog('重新探测', 'error', `${label}：${message}`);
-    showToast(`重新探测失败：${message}`, 'err');
-    return null;
+    showToast(`${label}：${message}`, 'err');
+    return { ok: false, error: message };
+  } finally {
+    recheckingAppIds.delete(id);
+    renderApps();
   }
 }
 
@@ -1315,7 +1500,7 @@ function patchCleanupLines(plan) {
 
 export async function addOrUpdateApp(event) {
   event.preventDefault();
-  setPrefixFieldError('');
+  clearAppFormErrors();
   if (!state.config || !state.configLoaded) {
     setSaveState('保存失败', false);
     appendLog('保存配置', 'error', '配置尚未加载，请先重试加载配置');
@@ -1341,16 +1526,34 @@ export async function addOrUpdateApp(event) {
     ? String(prevApp.prefix || '').trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '')
     : '';
   // 新增应用仍要求前缀或自定义域名；编辑 legacy/customDomain 应用允许空前缀（由 customDomain 接管）
-  if (!target || (!prevApp && !prefix && !customDomain)) {
-    appendLog('添加应用', 'error', '域名前缀和内网服务不能为空', { 前缀: prefix || '(空)', 目标: target || '(空)' });
+  const missingPrefixIdentity = !prevApp && !prefix && !customDomain;
+  if (!target || missingPrefixIdentity) {
+    if (missingPrefixIdentity) setFieldError('app-prefix', 'app-prefix-error', '域名前缀不能为空（或填写自定义域名）');
+    if (!target) setFieldError('app-target', 'app-target-error', '内网服务不能为空');
+    const message =
+      !target && missingPrefixIdentity
+        ? '域名前缀和内网服务不能为空'
+        : !target
+          ? '内网服务不能为空'
+          : '域名前缀不能为空（或填写自定义域名）';
+    appendLog('添加应用', 'error', message, { 前缀: prefix || '(空)', 目标: target || '(空)' });
+    showToast(message, 'err');
+    focusFirstInvalid([
+      missingPrefixIdentity ? 'app-prefix' : null,
+      !target ? 'app-target' : null,
+    ].filter(Boolean));
     return;
   }
   // 与后端一致的单级前缀校验：空值允许；编辑时前缀未变化跳过严格校验
   if (prefix && (!prevApp || prefix !== existingPrefix) && !APP_PREFIX_RE.test(prefix)) {
     const message = `域名前缀格式错误：${prefixRaw || prefix}（仅允许单级字母、数字与连字符）`;
-    setPrefixFieldError(message);
-    appendLog('更新应用', 'error', message, { 前缀: prefixRaw || prefix });
-    showToast(message, 'err');
+    reportFieldError({
+      fieldIds: ['app-prefix'],
+      errorId: 'app-prefix-error',
+      message,
+      step: '更新应用',
+      context: { 前缀: prefixRaw || prefix },
+    });
     return;
   }
   // 统一用派生 nas 域名（无根域时退回 prefix/externalDomain）识别同一域名，表单与导入共用
@@ -1360,7 +1563,12 @@ export async function addOrUpdateApp(event) {
   if (customDomain) {
     const domainPattern = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
     if (customDomain.startsWith('*.') || !domainPattern.test(customDomain)) {
-      appendLog('添加应用', 'error', `自定义域名格式错误：${customDomain}`, { 自定义域名: customDomain });
+      reportFieldError({
+        fieldIds: ['app-custom-domain'],
+        errorId: 'app-custom-domain-error',
+        message: `自定义域名格式错误：${customDomain}`,
+        context: { 自定义域名: customDomain },
+      });
       return;
     }
     const otherHosts = new Set();
@@ -1371,12 +1579,22 @@ export async function addOrUpdateApp(event) {
         .forEach((host) => otherHosts.add(String(host).toLowerCase()));
     }
     if (otherHosts.has(customDomain)) {
-      appendLog('添加应用', 'error', `自定义域名 ${customDomain} 与现有应用冲突，请更换域名`, { 自定义域名: customDomain });
+      reportFieldError({
+        fieldIds: ['app-custom-domain'],
+        errorId: 'app-custom-domain-error',
+        message: `自定义域名 ${customDomain} 与现有应用冲突，请更换域名`,
+        context: { 自定义域名: customDomain },
+      });
       return;
     }
   }
   if (pathPrefixRaw && pathPrefix && !/^\/[A-Za-z0-9._~-]+$/.test(pathPrefix)) {
-    appendLog('添加应用', 'error', `路径前缀格式错误：${pathPrefixRaw}`, { 路径前缀: pathPrefixRaw });
+    reportFieldError({
+      fieldIds: ['app-path-prefix'],
+      errorId: 'app-path-prefix-error',
+      message: `路径前缀格式错误：${pathPrefixRaw}`,
+      context: { 路径前缀: pathPrefixRaw },
+    });
     return;
   }
   // 编辑模式：先以磁盘旧值做 PATCH 预览 → 确认 → 真正 PATCH（后端清理旧 ESA/DDNS）→ 再保存其它设置
@@ -1472,7 +1690,12 @@ export async function addOrUpdateApp(event) {
 
   // 新增模式：先保存成功再 reset 表单，失败回滚内存并保留输入
   if (apps.some((app) => domainKey(app) === domainKey({ prefix }))) {
-    appendLog('添加应用', 'error', `域名前缀 ${prefix} 已存在`, { 前缀: prefix });
+    reportFieldError({
+      fieldIds: ['app-prefix'],
+      errorId: 'app-prefix-error',
+      message: `域名前缀 ${prefix} 已存在`,
+      context: { 前缀: prefix },
+    });
     return;
   }
   const newApp = {
@@ -1574,7 +1797,7 @@ export function editApp(id) {
     return;
   }
   state.editingId = id;
-  setPrefixFieldError('');
+  clearAppFormErrors();
   $('app-name').value = app.name;
   // 单级前缀输入只回填 app.prefix；legacy externalDomain 不再自动迁移为 customDomain，
   // 仅展示只读历史字段提示，迁移需用户显式填写自定义域名后保存（避免仅改名即触发后端清理 legacy 字段）
@@ -2111,6 +2334,21 @@ export function renderDeployPlanHtml(plan) {
 }
 
 // 展示部署预演弹窗：有 blockingErrors 时禁用执行按钮；resolve true=确认执行，false=取消/关闭
+function deployPlanFocusable(modal) {
+  if (!modal || typeof modal.querySelectorAll !== 'function') return [];
+  let list = [];
+  try {
+    list = Array.from(
+      modal.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ) || [],
+    );
+  } catch {
+    list = [];
+  }
+  return list.filter((el) => el && el.hidden !== true);
+}
+
 function showDeployPlan(plan, scopeText = '部署') {
   // 覆盖前先完整结算上一个未决预演弹窗（resolve false 并清理 keydown 监听），避免旧 Promise 永久挂起
   if (pendingDeployPlan) {
@@ -2123,6 +2361,7 @@ function showDeployPlan(plan, scopeText = '部署') {
     }
   }
   const blockingErrors = plan.blockingErrors || [];
+  const previousFocus = typeof document !== 'undefined' ? document.activeElement : null;
   const modal = $('deploy-plan-modal');
   const body = $('deploy-plan-body');
   if (!modal || !body) {
@@ -2161,10 +2400,36 @@ function showDeployPlan(plan, scopeText = '部署') {
       settled = true;
       modal.classList.add('hidden');
       cleanup();
+      if (previousFocus && typeof previousFocus.focus === 'function' && previousFocus.isConnected !== false) {
+        try { previousFocus.focus(); } catch { /* 忽略焦点归还失败 */ }
+      }
       resolve(value);
     }
     function onKey(event) {
-      if (event.key === 'Escape') finish(false);
+      if (!event) return;
+      if (pendingDeployPlan && pendingDeployPlan.finish !== finish) return;
+      if (event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        finish(false);
+        return;
+      }
+      if (event.key === 'Tab') {
+        const items = deployPlanFocusable(modal);
+        if (items.length === 0) return;
+        const current = typeof document !== 'undefined' ? document.activeElement : null;
+        let idx = items.indexOf(current);
+        if (idx === -1) idx = event.shiftKey ? 0 : items.length - 1;
+        const nextIdx = event.shiftKey ? (idx - 1 + items.length) % items.length : (idx + 1) % items.length;
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        const next = items[nextIdx];
+        if (next && typeof next.focus === 'function') next.focus();
+        return;
+      }
+      // Enter 仅当焦点位于确认按钮（且无阻塞错误）时执行
+      if (event.key === 'Enter' && okBtn && event.target === okBtn && blockingErrors.length === 0) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        finish(true);
+      }
     }
     if (okBtn) {
       okBtn.onclick = () => {
@@ -2687,10 +2952,10 @@ export async function handleDiagnoseAction(fixAction, appId) {
 
 /* ---------- 分组选择与批量操作 ---------- */
 
-// 全选/取消全选当前筛选后可见的应用
+// 全选/取消全选当前筛选后可见且所在分组未折叠的应用
 export function setVisibleAppsSelection(checked) {
-  const visible = visibleAppsOf();
-  for (const app of visible) {
+  const selectable = selectableAppsOf();
+  for (const app of selectable) {
     if (checked) selectedAppIds.add(app.id);
     else selectedAppIds.delete(app.id);
   }
@@ -2698,14 +2963,21 @@ export function setVisibleAppsSelection(checked) {
   return [...selectedAppIds];
 }
 
-// 单个卡片复选框勾选/取消
+// 单个卡片复选框勾选/取消：立即重绘以同步卡片高亮与批量栏提示
 export function setAppSelected(appId, checked) {
   const id = String(appId || '');
   if (!id) return false;
   if (checked) selectedAppIds.add(id);
   else selectedAppIds.delete(id);
-  syncBatchUi();
+  renderApps();
   return selectedAppIds.has(id);
+}
+
+// 移除当前筛选或折叠分组之外仍被选中的项，保留当前可选项
+export function clearHiddenSelectedApps() {
+  for (const id of hiddenSelectedIds()) selectedAppIds.delete(id);
+  renderApps();
+  return selectedAppIdsInOrder();
 }
 
 // 折叠/展开某个分组（状态存模块级 Set，重渲染后保持）
@@ -2738,34 +3010,79 @@ function selectedAppLabel(appId) {
   return app ? app.name || app.prefix || appId : appId;
 }
 
-// 批量重测：逐项写入日志，单个失败不影响其余
-export async function batchRecheckSelected() {
+// 批量重测：逐项写入日志，成功项进入 building 并轮询直至收敛；单个失败不影响其余
+export async function batchRecheckSelected(opts = {}) {
   const ids = selectedAppIdsInOrder();
   if (ids.length === 0) {
     showToast('请先选择要重测的应用', 'warn');
     return null;
   }
-  appendLog('批量重测', 'ok', `开始重新探测 ${ids.length} 个应用`);
+  const targets = ids.filter((id) => !recheckingAppIds.has(id));
+  if (targets.length === 0) {
+    showToast('所选应用正在检测中', 'warn');
+    return null;
+  }
+  targets.forEach((id) => recheckingAppIds.add(id));
+  renderApps();
+  appendLog('批量重测', 'ok', `开始重新探测 ${targets.length} 个应用`);
   try {
-    const data = await api.appRecheckBatch(ids);
+    const data = await api.appRecheckBatch(targets);
     const items = Array.isArray(data.items) ? data.items : [];
+    const started = [];
+    const successLabels = [];
+    const failLabels = [];
     for (const item of items) {
-      const label = selectedAppLabel(item.appId);
+      const itemId = String(item.appId ?? item.id ?? '');
+      const label = selectedAppLabel(itemId);
       if (item.ok) {
+        started.push(itemId);
+        const app = (state.config?.apps || []).find((a) => a && String(a.id) === itemId);
+        if (app) {
+          app.status = 'building';
+          app.lastError = '';
+        }
         appendLog('批量重测', 'ok', `${label}：${item.message || '已重新探测'}`);
       } else {
+        recheckingAppIds.delete(itemId);
+        failLabels.push(`${label}：${item.error || '重新探测失败'}`);
         appendLog('批量重测', 'error', `${label}：${item.error || '重新探测失败'}`);
       }
     }
+    for (const id of targets) {
+      if (!items.some((item) => String(item.appId ?? item.id ?? '') === id)) recheckingAppIds.delete(id);
+    }
+    renderApps();
+    Promise.resolve(refreshSummary()).catch(() => {});
+    if (started.length > 0) await pollRecheckTargets(started, opts);
+    for (const id of started) {
+      const label = selectedAppLabel(id);
+      const app = (state.config?.apps || []).find((a) => a && String(a.id) === id);
+      if (app && app.status === 'failed') {
+        failLabels.push(`${label}：${app.lastError || '探测失败'}`);
+        appendLog('批量重测', 'error', `${label}：${app.lastError || '探测失败'}`);
+      } else {
+        successLabels.push(label);
+      }
+    }
+    const okCount = successLabels.length;
+    const failCount = failLabels.length;
+    const detail = [
+      okCount > 0 ? `成功 ${okCount}（${successLabels.join('、')}）` : null,
+      failCount > 0 ? `失败 ${failCount}（${failLabels.join('；')}）` : null,
+    ].filter(Boolean).join('，');
+    const summaryMessage = `批量重测完成：${detail || '成功 0，失败 0'}`;
+    appendLog('批量重测', failCount > 0 ? 'warn' : 'ok', summaryMessage);
+    showToast(summaryMessage, failCount > 0 ? 'warn' : 'ok');
     refreshIcons();
-    showToast(data.message || '批量重新探测完成', 'ok');
-    refreshSummary().catch(() => {});
-    return data;
+    return { ...(data || {}), message: summaryMessage };
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
     appendLog('批量重测', 'error', message);
     showToast(`批量重测失败：${message}`, 'err');
     return null;
+  } finally {
+    targets.forEach((id) => recheckingAppIds.delete(id));
+    renderApps();
   }
 }
 
@@ -2894,9 +3211,10 @@ export async function batchDeleteSelected() {
     return null;
   }
   const names = ids.map((id) => selectedAppLabel(id));
+  const hiddenCount = ids.filter((id) => !selectableAppsOf().some((app) => app.id === id)).length;
   const first = await confirmDialog({
     title: '批量删除应用',
-    message: `即将删除以下 ${ids.length} 个应用：\n${names.map((name) => `- ${name}`).join('\n')}\n\n此操作不可撤销，建议先通过预览确认影响范围。`,
+    message: `即将删除以下 ${ids.length} 个应用${hiddenCount > 0 ? `（其中 ${hiddenCount} 个在当前筛选或折叠分组外）` : ''}：\n${names.map((name) => `- ${name}`).join('\n')}\n\n此操作不可撤销，建议先通过预览确认影响范围。`,
     okLabel: '下一步：预览',
     danger: true,
     checkbox: { label: '同时清理 ESA 加速域名与 DDNS CNAME（purge，不可撤销）', checked: false },
@@ -2992,9 +3310,11 @@ export async function applyBatchPatch() {
   }
   const label = BATCH_PATCH_LABELS[field] || field;
   const valueText = field === 'group' ? value || '（未分组）' : value ? '开' : '关';
+  const hiddenCount = ids.filter((id) => !selectableAppsOf().some((app) => app.id === id)).length;
+  const names = ids.map((id) => selectedAppLabel(id));
   const confirmed = await confirmDialog({
     title: '批量修改',
-    message: `将选中的 ${ids.length} 个应用的「${label}」修改为 ${valueText}？${field === 'group' ? '' : '\n\n修改 Lucky 反代 / ESA 加速开关会触发对应应用重新部署。'}`,
+    message: `将选中的 ${ids.length} 个应用${hiddenCount > 0 ? `（其中 ${hiddenCount} 个在当前筛选或折叠分组外）` : ''}的「${label}」修改为 ${valueText}？\n${names.map((name) => `- ${name}`).join('\n')}${field === 'group' ? '' : '\n\n修改 Lucky 反代 / ESA 加速开关会触发对应应用重新部署。'}`,
     okLabel: '应用',
   });
   if (!confirmed) {

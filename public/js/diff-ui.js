@@ -203,6 +203,47 @@ export function renderDiffHtml(diff, options = {}) {
 
 let activeDiffModal = null;
 
+// 轻量对话框栈（本模块保持无依赖 ESM）：仅栈顶响应 Esc/Tab/Enter
+const diffDialogStack = [];
+
+function diffFocusableIn(modal) {
+  if (!modal || typeof modal.querySelectorAll !== 'function') return [];
+  let list = [];
+  try {
+    list = Array.from(
+      modal.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ) || [],
+    );
+  } catch {
+    list = [];
+  }
+  return list.filter((el) => el && el.hidden !== true);
+}
+
+function diffTrapTab(event, modal) {
+  if (!event || event.key !== 'Tab') return;
+  const items = diffFocusableIn(modal);
+  if (items.length === 0) return;
+  const current = typeof document !== 'undefined' ? document.activeElement : null;
+  let idx = items.indexOf(current);
+  if (idx === -1) idx = event.shiftKey ? 0 : items.length - 1;
+  const nextIdx = event.shiftKey ? (idx - 1 + items.length) % items.length : (idx + 1) % items.length;
+  if (typeof event.preventDefault === 'function') event.preventDefault();
+  const next = items[nextIdx];
+  if (next && typeof next.focus === 'function') next.focus();
+}
+
+function diffRestoreFocus(previousFocus) {
+  if (!previousFocus || typeof previousFocus.focus !== 'function') return;
+  if (previousFocus.isConnected === false) return;
+  try {
+    previousFocus.focus();
+  } catch {
+    // 焦点归还失败不影响关闭
+  }
+}
+
 function closeModalState(state, value) {
   if (activeDiffModal === state) activeDiffModal = null;
   try {
@@ -241,6 +282,7 @@ export function showDiffModal(diff, options = {}) {
     const prev = activeDiffModal;
     closeModalState(prev, null);
   }
+  const previousFocus = typeof document !== 'undefined' ? document.activeElement : null;
 
   const titleEl = document.getElementById('diff-modal-title');
   if (titleEl) titleEl.textContent = title;
@@ -281,12 +323,15 @@ export function showDiffModal(diff, options = {}) {
 
   return new Promise((resolve) => {
     let settled = false;
+    const token = { modal };
     const cleanup = () => {
       if (okBtn) okBtn.onclick = null;
       if (cancelBtn) cancelBtn.onclick = null;
       if (closeBtn) closeBtn.onclick = null;
       modal.onclick = null;
       if (typeof document !== 'undefined') document.removeEventListener('keydown', onKey);
+      const stackIdx = diffDialogStack.lastIndexOf(token);
+      if (stackIdx >= 0) diffDialogStack.splice(stackIdx, 1);
       if (activeDiffModal === state) activeDiffModal = null;
     };
     function finish(value) {
@@ -324,12 +369,30 @@ export function showDiffModal(diff, options = {}) {
       }
       modal.classList.add('hidden');
       cleanup();
+      diffRestoreFocus(previousFocus);
       resolve(result);
     }
     function onKey(event) {
       if (!event) return;
-      if (event.key === 'Escape') finish(false);
-      else if (event.key === 'Enter') finish(true);
+      if (diffDialogStack.length > 0 && diffDialogStack[diffDialogStack.length - 1] !== token) return;
+      if (event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        finish(false);
+        return;
+      }
+      if (event.key === 'Tab') {
+        diffTrapTab(event, modal);
+        return;
+      }
+      // Enter 仅当焦点位于确认按钮时确认；复选框/关闭/取消等不触发
+      if (event.key === 'Enter') {
+        const target = event.target;
+        const onOk = target && okBtn && (target === okBtn || (typeof okBtn.contains === 'function' && okBtn.contains(target)));
+        if (onOk) {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          finish(true);
+        }
+      }
     }
     if (okBtn) okBtn.onclick = () => finish(true);
     if (cancelBtn) cancelBtn.onclick = () => finish(false);
@@ -342,6 +405,7 @@ export function showDiffModal(diff, options = {}) {
       cancel: () => finish(false),
       finish,
     };
+    diffDialogStack.push(token);
     activeDiffModal = state;
     if (okBtn && typeof okBtn.focus === 'function') okBtn.focus();
     if (typeof window !== 'undefined') window.lucide?.createIcons?.();

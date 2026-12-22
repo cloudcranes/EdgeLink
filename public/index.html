@@ -183,7 +183,14 @@
               </div>
             </div>
 
-            <div id="pending-banner" class="pending-banner" hidden>
+            <div id="health-error" class="health-error" role="alert" hidden>
+              <span id="health-error-text"></span>
+              <button id="health-retry" class="btn btn-ghost btn-sm" type="button">
+                <i data-lucide="refresh-cw"></i><span>重试</span>
+              </button>
+            </div>
+
+            <div id="pending-banner" class="pending-banner" role="status" aria-live="polite" hidden>
               <span class="pending-banner-icon"><i data-lucide="alert-triangle"></i></span>
               <span class="pending-banner-text" id="pending-banner-text"></span>
               <div class="pending-banner-actions">
@@ -193,6 +200,9 @@
                   </summary>
                   <div class="pending-failed-list" id="pending-failed-list"></div>
                 </details>
+                <button class="btn btn-ghost pending-banner-action" id="pending-cname-action" type="button" hidden>
+                  <i data-lucide="wand-2"></i><span>一键修复 CNAME</span>
+                </button>
                 <button class="btn btn-ghost pending-banner-action" id="pending-banner-action" type="button">
                   <i data-lucide="arrow-right"></i><span>查看</span>
                 </button>
@@ -277,6 +287,9 @@
               </label>
               <div id="app-batch-bar" class="app-batch-bar" hidden>
                 <span id="app-batch-count" class="app-batch-count">已选 0 个应用</span>
+                <button id="batch-clear-hidden" class="btn btn-ghost btn-sm" type="button" title="取消选中当前筛选或折叠分组之外的应用" hidden>
+                  <i data-lucide="x"></i><span>移除隐藏项</span>
+                </button>
                 <button id="batch-recheck" class="btn btn-secondary btn-sm" type="button" data-batch-action="recheck" title="批量重新探测 cdn 可达性">
                   <i data-lucide="refresh-cw"></i><span>批量重测</span>
                 </button>
@@ -336,7 +349,8 @@
                 </label>
                 <label>
                   内网服务
-                  <input id="app-target" type="text" placeholder="192.168.1.5:8080" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                  <input id="app-target" type="text" placeholder="192.168.1.5:8080" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="app-target-error" />
+                  <span id="app-target-error" class="hint" role="alert" hidden></span>
                 </label>
                 <label>
                   分组（可选）
@@ -362,14 +376,16 @@
                 <div class="app-fields app-advanced-fields">
                   <label>
                     自定义域名（可选）
-                    <input id="app-custom-domain" type="text" placeholder="git.example.com" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                    <input id="app-custom-domain" type="text" placeholder="git.example.com" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="app-custom-domain-error" />
                     <span class="hint">留空则使用 {prefix}.cdn.{root}；设置后 Lucky 反代域名与 ESA 加速域名改用该域名，CNAME 指向回源域名 {prefix}.nas.{root}</span>
+                    <span id="app-custom-domain-error" class="hint" role="alert" hidden></span>
                     <span id="app-legacy-hint" class="hint" hidden></span>
                   </label>
                   <label>
                     路径前缀（实验性）
-                    <input id="app-path-prefix" type="text" placeholder="/git" disabled autocapitalize="off" autocorrect="off" spellcheck="false" />
+                    <input id="app-path-prefix" type="text" placeholder="/git" disabled autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="app-path-prefix-error" />
                     <span id="app-path-prefix-hint" class="hint">路径前缀需 Lucky 路径匹配实测后开启（config.features.luckyLocationPath=true）</span>
+                    <span id="app-path-prefix-error" class="hint" role="alert" hidden></span>
                   </label>
                 </div>
               </details>

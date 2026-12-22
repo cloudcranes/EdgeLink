@@ -111,7 +111,7 @@ class FakeElement {
     this.children = [];
   }
   get textContent() {
-    if (this.children.length) return this.children.map((c) => c.textContent).join('');
+    if (this.children.length) return this._textContent + this.children.map((c) => c.textContent).join('');
     return this._textContent;
   }
   set textContent(v) {
@@ -607,27 +607,29 @@ function latestLogs(dom) {
 }
 
 test(
-  'existing.js deleteEsaRecord：有 ddnsSub 弹三态框；Esc/关闭/点遮罩（choice=null）视为取消且不调用删除 API',
+  'existing.js deleteEsaRecord：有 ddnsSub 弹确认框；取消/关闭/Esc/点遮罩均视为取消且不调用删除 API',
   { timeout: 5000 },
   async () => {
-    for (const action of ['escape', 'close', 'backdrop']) {
+    for (const action of ['escape', 'close', 'backdrop', 'cancel']) {
       const dom = useDom(createFakeDom());
       globalThis.sessionStorage = createFakeStorage();
       const calls = setupEsaDeleteFetch({ name: 'app1.cdn.alanmaster.top', ddnsSub: 'app1.cdn' });
       const done = existing.deleteEsaRecord('9001', 'app1.cdn.alanmaster.top');
-      await waitFor(() => !dom.modal.classList.contains('hidden') && dom.cancelBtn.textContent === '只删 ESA');
+      await waitFor(() => !dom.modal.classList.contains('hidden') && dom.title.innerHTML.includes('删除 ESA 加速域名'));
 
       assert.match(dom.title.innerHTML, /删除 ESA 加速域名/);
       assert.match(dom.body.textContent, /app1\.cdn\.alanmaster\.top/);
       assert.match(dom.body.textContent, /app1\.cdn/);
       assert.match(dom.body.textContent, /Lucky DDNS/);
       assert.match(dom.body.textContent, /CNAME/);
-      assert.match(dom.okBtn.innerHTML, /连带删除/);
-      assert.equal(dom.cancelBtn.textContent, '只删 ESA');
+      assert.match(dom.okBtn.innerHTML, /删除 ESA/);
+      assert.equal(dom.cancelBtn.textContent, '取消');
       assert.equal(dom.okBtn.classList.contains('btn-danger'), true);
+      assert.ok(dom.body.querySelector('.confirm-checkbox'), '应提供「同时删除 CNAME」复选框');
 
       if (action === 'escape') dom.document.dispatchKey('Escape');
       else if (action === 'close') dom.closeBtn.click();
+      else if (action === 'cancel') dom.cancelBtn.click();
       else dom.modal.click();
 
       await done;
@@ -642,13 +644,13 @@ test(
   },
 );
 
-test('existing.js deleteEsaRecord：选择「只删 ESA」（choice=false）继续执行且 purgeDdns=false', { timeout: 5000 }, async () => {
+test('existing.js deleteEsaRecord：默认确认仅删 ESA（purgeDdns=false）', { timeout: 5000 }, async () => {
   const dom = useDom(createFakeDom());
   globalThis.sessionStorage = createFakeStorage();
   const calls = setupEsaDeleteFetch({ name: 'app1.cdn.alanmaster.top', ddnsSub: 'app1.cdn' });
   const done = existing.deleteEsaRecord('9001', 'app1.cdn.alanmaster.top');
-  await waitFor(() => !dom.modal.classList.contains('hidden') && dom.cancelBtn.textContent === '只删 ESA');
-  dom.cancelBtn.click();
+  await waitFor(() => !dom.modal.classList.contains('hidden') && dom.title.innerHTML.includes('删除 ESA 加速域名'));
+  dom.okBtn.click();
   await done;
   assert.equal(calls.length, 2);
   assert.ok(calls[0].url.includes('dryRun=1'));
@@ -661,12 +663,15 @@ test('existing.js deleteEsaRecord：选择「只删 ESA」（choice=false）继�
   );
 });
 
-test('existing.js deleteEsaRecord：选择「连带删除」（choice=true）→ purgeDdns=true 真删', { timeout: 5000 }, async () => {
+test('existing.js deleteEsaRecord：勾选连带删除 → purgeDdns=true 真删', { timeout: 5000 }, async () => {
   const dom = useDom(createFakeDom());
   globalThis.sessionStorage = createFakeStorage();
   const calls = setupEsaDeleteFetch({ name: 'app1.cdn.alanmaster.top', ddnsSub: 'app1.cdn' });
   const done = existing.deleteEsaRecord('9001', 'app1.cdn.alanmaster.top');
-  await waitFor(() => !dom.modal.classList.contains('hidden') && dom.okBtn.innerHTML.includes('连带删除'));
+  await waitFor(() => !dom.modal.classList.contains('hidden') && dom.title.innerHTML.includes('删除 ESA 加速域名'));
+  const checkbox = dom.document.createdInputs[dom.document.createdInputs.length - 1];
+  assert.ok(checkbox, '应渲染复选框');
+  checkbox.checked = true;
   dom.okBtn.click();
   await done;
   assert.equal(calls.length, 2);

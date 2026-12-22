@@ -20,39 +20,103 @@ function numFlash(id) {
   el.classList.add('num-flash');
 }
 
-export async function refreshSummary() {
-  try {
-    const [data, diagItems] = await Promise.all([
-      api.fetchSummary(),
-      fetchEsaCnameDiagnostics(),
-    ]);
-    const s = data.summary;
-    const apps = state.config?.apps || [];
-    const rootDomain = getRootDomain(state.config);
-    const fixableCname = diagItems.filter((i) => i.fixable);
+// 记录上次健康率文本：仅数字变化时闪烁，避免每 60s 刷新都闪
+let lastHealthRateText = null;
 
-    // 健康率 = 已就绪应用 / 应用总数
+function renderSummaryError(message) {
+  const big = document.getElementById('health-rate');
+  if (big) {
+    big.textContent = '—';
+    if (big.parentElement) {
+      big.parentElement.classList.remove('warn');
+      big.parentElement.classList.remove('danger');
+    }
+  }
+  lastHealthRateText = '—';
+  const suffix = document.getElementById('health-rate-suffix');
+  if (suffix) suffix.textContent = `摘要加载失败：${message}`;
+  const errorBox = document.getElementById('health-error');
+  if (errorBox) errorBox.hidden = false;
+  const errorText = document.getElementById('health-error-text');
+  if (errorText) errorText.textContent = `摘要加载失败：${message}`;
+  const fab = document.getElementById('exception-fab');
+  if (fab) fab.hidden = true;
+  const banner = document.getElementById('pending-banner');
+  if (banner) banner.hidden = true;
+  refreshIcons();
+}
+
+export async function refreshSummary() {
+  let data;
+  let diagItems = [];
+  let diagError = '';
+  try {
+    // 摘要与 CNAME 诊断互不阻塞：诊断失败不清空摘要，也不静默变成「无问题」
+    const [summaryRes, diagRes] = await Promise.allSettled([
+      api.fetchSummary(),
+      api.fetchEsaCnameDiagnostics(),
+    ]);
+    if (summaryRes.status !== 'fulfilled') throw summaryRes.reason;
+    data = summaryRes.value;
+    if (diagRes.status === 'fulfilled') {
+      diagItems = Array.isArray(diagRes.value?.items) ? diagRes.value.items : [];
+    } else {
+      const reason = diagRes.reason;
+      diagError = reason && reason.message ? reason.message : String(reason || '未知错误');
+    }
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    renderSummaryError(message);
+    return { healthRate: null, errorApps: [], total: 0, live: 0, error: message };
+  }
+  try {
+    const s = data.summary || {};
+    const apps = state.config?.apps || [];
+    const fixableCname = diagItems.filter((i) => i && i.fixable);
+
+    // 健康率 = 已就绪应用 / 已探测应用（live+failed+building）；pending 尚未探测，不计入分母
     const total = apps.length;
     const live = apps.filter((a) => a.status === 'live').length;
     const failed = apps.filter((a) => a.status === 'failed').length;
     const building = apps.filter((a) => a.status === 'building').length;
     const pending = apps.filter((a) => a.status === 'pending').length;
-    const healthRate = total > 0 ? Math.round((live / total) * 100) : null;
+    const probed = live + failed + building;
+    const healthRate = probed > 0 ? Math.round((live / probed) * 100) : null;
     const errorApps = apps.filter((a) => a.status === 'failed' || (a.lastError && (a.status === 'building' || a.status === 'pending')));
 
     // 中央大数字
     const big = document.getElementById('health-rate');
+    const rateText = healthRate === null ? '—' : String(healthRate);
     if (big) {
-      big.textContent = healthRate === null ? '—' : String(healthRate);
-      big.parentElement.classList.toggle('warn', healthRate !== null && healthRate < 90);
-      big.parentElement.classList.toggle('danger', healthRate !== null && healthRate < 70);
-      numFlash('health-rate');
+      big.textContent = rateText;
+      if (big.parentElement) {
+        big.parentElement.classList.toggle('warn', healthRate !== null && healthRate < 90);
+        big.parentElement.classList.toggle('danger', healthRate !== null && healthRate < 70);
+      }
+      if (rateText !== lastHealthRateText) {
+        numFlash('health-rate');
+        lastHealthRateText = rateText;
+      }
     }
     const suffix = document.getElementById('health-rate-suffix');
-    if (suffix) suffix.textContent = total > 0 ? `${live}/${total} 应用已就绪` : '尚未配置应用';
+    if (suffix) {
+      if (total === 0) suffix.textContent = '尚未配置应用';
+      else if (probed === 0) suffix.textContent = `${total} 个应用待检测`;
+      else suffix.textContent = `${live}/${probed} 应用已就绪${pending > 0 ? ` · ${pending} 个待检测` : ''}`;
+    }
+    const errorBox = document.getElementById('health-error');
+    if (errorBox) errorBox.hidden = true;
 
     // 4 周围小指标
-    setText('health-metric-apps', total > 0 ? `${total}${errorApps.length ? ` / ${errorApps.length} 异常` : ''}` : '—', errorApps.length ? 'warn' : 'ok');
+    const appMetricParts = [];
+    if (errorApps.length) appMetricParts.push(`${errorApps.length} 异常`);
+    if (pending > 0) appMetricParts.push(`${pending} 待检测`);
+    if (building > 0 && errorApps.length === 0) appMetricParts.push(`${building} 检测中`);
+    setText(
+      'health-metric-apps',
+      total > 0 ? `${total}${appMetricParts.length ? ` / ${appMetricParts.join(' / ')}` : ''}` : '—',
+      errorApps.length ? 'warn' : 'ok',
+    );
     setText('health-metric-cdn', s.esaPanelDomains ? `${s.esaPanelDomains} 个` : '—', s.esaPanelDomains ? 'ok' : 'muted', '面板管理的 ESA 加速域名（*.cdn）数量');
     setText(
       'health-metric-lucky',
@@ -66,13 +130,22 @@ export async function refreshSummary() {
       s.luckyNasSsl ? '✓ Lucky(*.nas)' : '✗ Lucky(*.nas)',
       s.luckyDdnsNasTask ? '✓ DDNS' : '✗ DDNS',
     ].join(' ');
-    // 新后端：按证书最近到期剩余天数展示；旧后端无 certs 字段时回退齐备/缺失
-    const worstDaysLeft = s.certs?.worstDaysLeft;
-    if (worstDaysLeft !== null && worstDaysLeft !== undefined && Number.isFinite(Number(worstDaysLeft))) {
+    // 新后端：按证书最近到期剩余天数展示；unknown 不误报缺失，负天数明确显示已过期；旧后端无 certs 字段时回退齐备/缺失
+    const certs = s.certs;
+    const worstDaysLeft = certs?.worstDaysLeft;
+    const hasWorstDays = worstDaysLeft !== null && worstDaysLeft !== undefined && Number.isFinite(Number(worstDaysLeft));
+    if (certs && (certs.level === 'unknown' || (!hasWorstDays && certs.level !== undefined))) {
+      setText('health-metric-cert', '未知', 'muted', `${certDetail} · 暂无有效证书数据`);
+    } else if (hasWorstDays) {
       const daysLeft = Number(worstDaysLeft);
-      const level = s.certs?.level;
-      const certTone = level === 'critical' ? 'danger' : level === 'warn' ? 'warn' : 'ok';
-      setText('health-metric-cert', `${daysLeft} 天`, certTone, `${certDetail} · 最近到期剩余 ${daysLeft} 天`);
+      const level = certs?.level;
+      if (daysLeft < 0) {
+        const expiredDays = Math.abs(daysLeft);
+        setText('health-metric-cert', `已过期 ${expiredDays} 天`, 'danger', `${certDetail} · 证书已过期 ${expiredDays} 天`);
+      } else {
+        const certTone = level === 'critical' ? 'danger' : level === 'warn' ? 'warn' : 'ok';
+        setText('health-metric-cert', `${daysLeft} 天`, certTone, `${certDetail} · 最近到期剩余 ${daysLeft} 天`);
+      }
     } else {
       setText('health-metric-cert', certOk ? '齐备' : '缺失', certOk ? 'ok' : 'warn', certDetail);
     }
@@ -104,44 +177,72 @@ export async function refreshSummary() {
       }
     }
 
-    // 主页待处理条
+    // 主页待处理条：文案与主按钮按同一优先级排列，并列出各分项计数
     const banner = document.getElementById('pending-banner');
     const bannerText = document.getElementById('pending-banner-text');
     const bannerAction = document.getElementById('pending-banner-action');
+    const cnameAction = document.getElementById('pending-cname-action');
     const failedMenu = document.getElementById('pending-failed-menu');
     const failedSummaryText = document.getElementById('pending-failed-summary-text');
     const failedList = document.getElementById('pending-failed-list');
+    const errors = errorApps.length > 0;
+    const cnameMissing = fixableCname.length > 0;
+    const hasFailedRetries = failedItems.length > 0;
+    const hasDiagError = Boolean(diagError);
     if (banner && bannerText) {
-      const errors = errorApps.length > 0;
-      const cnameMissing = fixableCname.length > 0;
-      const hasFailedRetries = failedItems.length > 0;
-      if (errors || cnameMissing) {
+      if (errors || cnameMissing || hasFailedRetries || hasDiagError) {
         banner.hidden = false;
+        let mainText = '';
+        let mode = 'view-apps';
+        let actionLabel = '查看';
+        let actionIcon = 'arrow-right';
         if (errors) {
           const names = errorApps.slice(0, 3).map((a) => a.name || a.prefix).join('、');
           const more = errorApps.length > 3 ? ` 等 ${errorApps.length} 个` : '';
-          bannerText.innerHTML = `<strong>${errorApps.length}</strong> 个应用需要关注：${escapeHtml(names)}${escapeHtml(more)} · 最近失败：${escapeHtml(errorApps[0]?.lastError || '查看详情')}`;
+          mainText = `<strong>${errorApps.length}</strong> 个应用需要关注：${escapeHtml(names)}${escapeHtml(more)} · 最近失败：${escapeHtml(errorApps[0]?.lastError || '查看详情')}`;
+          mode = 'view-apps';
+          actionLabel = '查看';
+          actionIcon = 'arrow-right';
+        } else if (hasDiagError) {
+          mainText = `<strong>CNAME 诊断暂不可用</strong>：${escapeHtml(diagError)}`;
+          mode = 'refresh-summary';
+          actionLabel = '重试诊断';
+          actionIcon = 'refresh-cw';
         } else if (hasFailedRetries) {
-          bannerText.innerHTML = `<strong>${failedItems.length}</strong> 项 ESA 修复失败，点击右侧「重试 N 项失败」单独处理`;
+          mainText = `<strong>${failedItems.length}</strong> 项 ESA 修复失败，点击右侧「重试 ${failedItems.length} 项」单独处理`;
+          mode = 'fix-cname-retry';
+          actionLabel = `重试 ${failedItems.length} 项`;
+          actionIcon = 'rotate-cw';
         } else {
           const names = fixableCname.slice(0, 3).map((i) => i.name || i.prefix).join('、');
           const more = fixableCname.length > 3 ? ` 等 ${fixableCname.length} 个` : '';
-          bannerText.innerHTML = `<strong>${fixableCname.length}</strong> 个应用 ESA CNAME 未配置（${escapeHtml(names)}${escapeHtml(more)}），点击右侧一键修复`;
+          mainText = `<strong>${fixableCname.length}</strong> 个应用 ESA CNAME 未配置（${escapeHtml(names)}${escapeHtml(more)}），点击右侧一键修复`;
+          mode = 'fix-cname';
+          actionLabel = '一键修复';
+          actionIcon = 'wand-2';
         }
+        const breakdown = [];
+        if (errors) breakdown.push(`应用异常 ${errorApps.length}`);
+        if (cnameMissing) breakdown.push(`CNAME 缺失 ${fixableCname.length}`);
+        if (hasFailedRetries) breakdown.push(`修复失败 ${failedItems.length}`);
+        if (hasDiagError) breakdown.push('CNAME 诊断失败');
+        const breakdownHtml = breakdown.length
+          ? `<span class="pending-banner-breakdown">${breakdown.map((p) => `<span class="pending-breakdown-item">${escapeHtml(p)}</span>`).join('')}</span>`
+          : '';
+        bannerText.innerHTML = mainText + breakdownHtml;
         if (bannerAction) {
-          // 有失败项待重试：主按钮切到「重试」；否则保持一键修复
-          if (hasFailedRetries) {
-            bannerAction.hidden = false;
-            bannerAction.innerHTML = `<i data-lucide="rotate-cw"></i><span>重试 ${failedItems.length} 项</span>`;
-            bannerAction.dataset.mode = 'fix-cname-retry';
-          } else if (cnameMissing && !errors) {
-            bannerAction.hidden = false;
-            bannerAction.innerHTML = '<i data-lucide="wand-2"></i><span>一键修复</span>';
-            bannerAction.dataset.mode = 'fix-cname';
+          bannerAction.hidden = false;
+          bannerAction.innerHTML = `<i data-lucide="${actionIcon}"></i><span>${escapeHtml(actionLabel)}</span>`;
+          bannerAction.dataset.mode = mode;
+        }
+        if (cnameAction) {
+          const showCnameAction = cnameMissing && mode !== 'fix-cname';
+          cnameAction.hidden = !showCnameAction;
+          if (showCnameAction) {
+            cnameAction.innerHTML = '<i data-lucide="wand-2"></i><span>一键修复 CNAME</span>';
+            cnameAction.dataset.mode = 'fix-cname';
           } else {
-            bannerAction.hidden = false;
-            bannerAction.innerHTML = '<i data-lucide="arrow-right"></i><span>查看</span>';
-            bannerAction.dataset.mode = 'view-apps';
+            cnameAction.dataset.mode = '';
           }
         }
         // 失败下拉：只有 hasFailedRetries 时显示
@@ -161,18 +262,21 @@ export async function refreshSummary() {
             failedList.innerHTML = '';
           }
         }
-        refreshIcons();
       } else {
         banner.hidden = true;
         if (bannerAction) bannerAction.hidden = true;
+        if (cnameAction) cnameAction.hidden = true;
         if (failedMenu) { failedMenu.hidden = true; failedMenu.removeAttribute('open'); }
         if (failedList) failedList.innerHTML = '';
       }
     }
+    refreshIcons();
 
-    return { healthRate, errorApps, total, live, fixableCname };
+    return { healthRate, errorApps, total, live, fixableCname, pending, diagError };
   } catch (error) {
-    return { healthRate: null, errorApps: [], total: 0, live: 0, error: error.message };
+    const message = error && error.message ? error.message : String(error);
+    renderSummaryError(message);
+    return { healthRate: null, errorApps: [], total: 0, live: 0, error: message };
   }
 }
 
