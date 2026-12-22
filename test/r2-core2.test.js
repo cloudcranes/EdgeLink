@@ -33,6 +33,13 @@ const state = {
   esaUpdates: [],
   esaDeletes: [],
   tasks: [],
+  taskDetailByKey: {},
+  listStripsContent: false,
+  taskDetailFail: false,
+  taskDetailEmpty: false,
+  taskDetailFailKeys: [],
+  taskDetailFailAfter: 0,
+  taskDetailCalls: 0,
   ddnsPuts: [],
   ddnsPutFail: false,
   ssl: [],
@@ -215,11 +222,45 @@ async function mockFetch(url, opts = {}) {
     else if (body) state.rules.push(clone(body));
     payload = { ret: 0 };
   } else if (api === '/api/ddnstasklist' && method === 'GET') {
-    payload = { ret: 0, data: clone(state.tasks) };
+    const tasks = state.listStripsContent
+      ? state.tasks.map((task) => ({
+          ...clone(task),
+          Records: (Array.isArray(task.Records) ? task.Records : []).map((record) => {
+            const d = record && record.SyncRecordData && typeof record.SyncRecordData === 'object'
+              ? record.SyncRecordData
+              : record || {};
+            // 真实 Lucky list 记录只有扁平字段，不含 SyncRecordData/CNAMEContent/ipv6Address
+            return {
+              Remark: d.remark || record.Remark || '',
+              DomainName: d.DomainName || record.DomainName || '',
+              SubDomain: d.SubDomainName || record.SubDomain || '',
+              UpdateStatus: 0,
+              Type: d.type || record.Type || '',
+              Key: record.Key,
+              Line: d.line || record.Line || '',
+              Enable: true,
+            };
+          }),
+        }))
+      : state.tasks;
+    payload = { ret: 0, data: clone(tasks) };
   } else if (/^\/api\/ddns\/task\//.test(api) && method === 'GET') {
     const key = decodeURIComponent(api.slice('/api/ddns/task/'.length));
-    const task = state.tasks.find((t) => t.TaskKey === key) || { TaskKey: key, DNS: { Name: 'alidns' }, Records: [] };
-    payload = { ret: 0, task: clone(task) };
+    state.taskDetailCalls += 1;
+    if (
+      state.taskDetailFail ||
+      state.taskDetailFailKeys.includes(key) ||
+      (state.taskDetailFailAfter > 0 && state.taskDetailCalls > state.taskDetailFailAfter)
+    ) {
+      payload = { ret: 1, msg: '任务明细读取失败' };
+    } else if (state.taskDetailEmpty) {
+      payload = { ret: 0 };
+    } else {
+      const task =
+        state.taskDetailByKey[key] ||
+        state.tasks.find((t) => t.TaskKey === key) || { TaskKey: key, DNS: { Name: 'alidns' }, Records: [] };
+      payload = { ret: 0, task: clone(task) };
+    }
   } else if (api === '/api/ddns' && method === 'PUT') {
     const key = u.searchParams.get('key') || '';
     state.ddnsPuts.push({ key, body });
@@ -371,6 +412,13 @@ function resetState() {
   state.esaUpdates = [];
   state.esaDeletes = [];
   state.tasks = [];
+  state.taskDetailByKey = {};
+  state.listStripsContent = false;
+  state.taskDetailFail = false;
+  state.taskDetailEmpty = false;
+  state.taskDetailFailKeys = [];
+  state.taskDetailFailAfter = 0;
+  state.taskDetailCalls = 0;
   state.ddnsPuts = [];
   state.ddnsPutFail = false;
   state.ssl = [];
@@ -908,6 +956,251 @@ test('B8 scheduler autoHeal 修复时统一改写 remark（内容相同仅 remar
   assert.equal(plan.esa.cnames.find((item) => item.appId === 'heal-app').status, 'unchanged');
   assert.equal(plan.esa.aaaa.find((item) => item.appId === 'heal-app').status, 'unchanged');
   assert.equal(plan.ddns.update.some((item) => item.appId === 'heal-app'), false);
+});
+
+test('DDNS 预演：Lucky list 记录无内容字段时按 Key 从任务明细补全，已一致记录判 unchanged 而非 update', async () => {
+  const cfg = baseConfig();
+  cfg.apps = [mkApp('plan-app', 'planapp', { name: 'Plan App', luckyEnabled: false, esaEnabled: true })];
+  writeCfg(cfg);
+  state.rules = [gatewayRule([])];
+  state.esaRecords = [
+    esaRecordRaw(
+      'planapp.cdn.alanmaster.top',
+      'planapp.nas.alanmaster.top',
+      'planapp.cdn.alanmaster.top.a1.inittt.com',
+    ),
+  ];
+  state.esaCertificates = [esaCert(new Date(Date.now() + 60 * DAY).toISOString(), ['*.cdn.alanmaster.top'])];
+  // 真实 Lucky list 记录：只有扁平字段（无 SyncRecordData/CNAMEContent/ipv6Address），由 mock 按 listStripsContent 剥离
+  state.tasks = [
+    {
+      TaskKey: 'T_CNAME',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('CNAME', 'planapp.cdn', {
+          CNAMEContent: 'planapp.cdn.alanmaster.top.a1.inittt.com',
+          remark: 'EdgeLink Plan App',
+        }),
+      ],
+    },
+    {
+      TaskKey: 'T_AAAA',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('AAAA', 'planapp.nas', {
+          ipv6Address: '{ipv6Addr}',
+          remark: 'EdgeLink Plan App',
+        }),
+      ],
+    },
+  ];
+  state.listStripsContent = true;
+  state.fetchCalls = [];
+  const plan = await deployLib.planDeploy(readCfgFile(), { parts: ['esa'] });
+  assert.deepEqual(plan.blockingErrors, []);
+  const cname = plan.esa.cnames.find((item) => item.appId === 'plan-app');
+  const aaaa = plan.esa.aaaa.find((item) => item.appId === 'plan-app');
+  assert.equal(cname.status, 'unchanged', `CNAME 不应误报 update：${JSON.stringify(cname)}`);
+  assert.equal(aaaa.status, 'unchanged', `AAAA 不应误报 update：${JSON.stringify(aaaa)}`);
+  assert.equal(plan.ddns.update.some((item) => item.appId === 'plan-app'), false);
+  const luckyApis = state.fetchCalls
+    .filter((call) => call.host === '192.168.1.107' && call.pathname.includes('/api/'))
+    .map((call) => call.pathname.slice(call.pathname.indexOf('/api/')))
+    .sort();
+  assert.deepEqual(
+    luckyApis,
+    ['/api/ddns/task/T_AAAA', '/api/ddns/task/T_CNAME', '/api/ddnstasklist', '/api/info'],
+    '应复用 list 登录会话，不重复探测 /api/info',
+  );
+});
+
+test('调度自愈后置校验：Lucky list 记录无内容字段时按明细校验 CNAME 内容，不误判自愈失败', async () => {
+  const cfg = baseConfig();
+  cfg.scheduler.autoHeal = true;
+  cfg.scheduler.autoHealCooldownSec = 0;
+  cfg.scheduler.maxHealPerRun = 3;
+  cfg.apps = [mkApp('heallist-app', 'heallist', { name: 'Heal List App', luckyEnabled: false, esaEnabled: true })];
+  writeCfg(cfg);
+  state.rules = [gatewayRule([])];
+  state.esaRecords = [
+    esaRecordRaw(
+      'heallist.cdn.alanmaster.top',
+      'old.nas.alanmaster.top',
+      'heallist.cdn.alanmaster.top.a1.inittt.com',
+    ),
+  ];
+  state.esaCertificates = [esaCert(new Date(Date.now() + 60 * DAY).toISOString(), ['*.cdn.alanmaster.top'])];
+  state.tasks = [
+    {
+      TaskKey: 'T_CNAME',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('CNAME', 'heallist.cdn', {
+          CNAMEContent: 'heallist.cdn.alanmaster.top.a1.inittt.com',
+          remark: 'EdgeLink Heal List App',
+        }),
+      ],
+    },
+    {
+      TaskKey: 'T_AAAA',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('AAAA', 'heallist.nas', {
+          ipv6Address: '{ipv6Addr}',
+          remark: 'EdgeLink Heal List App',
+        }),
+      ],
+    },
+    {
+      TaskKey: 'T_OTHER',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('CNAME', 'unrelated.cdn', {
+          CNAMEContent: 'unrelated.cdn.alanmaster.top.a1.inittt.com',
+          remark: 'Other',
+        }),
+      ],
+    },
+  ];
+  state.listStripsContent = true;
+  // 无关任务明细读取失败不应拖累本应用后置校验
+  state.taskDetailFailKeys = ['T_OTHER'];
+  const result = await scheduler.runOnce('audit');
+  assert.equal(result.issues, 1, JSON.stringify(result.details));
+  assert.equal(result.healed, 1, `自愈后置校验不应误判失败：${JSON.stringify(result.errors)}`);
+  assert.deepEqual(result.errors, []);
+  assert.equal(
+    state.esaRecords.find((rec) => rec.recordName === 'heallist.cdn.alanmaster.top').data.value,
+    'heallist.nas.alanmaster.top',
+  );
+});
+
+test('DDNS 预演：list 记录无内容且任务明细读取失败时阻断并报告读取失败，不误报 update', async () => {
+  const cfg = baseConfig();
+  cfg.apps = [mkApp('planfail-app', 'planfail', { name: 'Plan Fail App', luckyEnabled: false, esaEnabled: true })];
+  writeCfg(cfg);
+  state.rules = [gatewayRule([])];
+  state.esaRecords = [
+    esaRecordRaw(
+      'planfail.cdn.alanmaster.top',
+      'planfail.nas.alanmaster.top',
+      'planfail.cdn.alanmaster.top.a1.inittt.com',
+    ),
+  ];
+  state.esaCertificates = [esaCert(new Date(Date.now() + 60 * DAY).toISOString(), ['*.cdn.alanmaster.top'])];
+  state.tasks = [
+    {
+      TaskKey: 'T_CNAME',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('CNAME', 'planfail.cdn', {
+          CNAMEContent: 'planfail.cdn.alanmaster.top.a1.inittt.com',
+          remark: 'EdgeLink Plan Fail App',
+        }),
+      ],
+    },
+    {
+      TaskKey: 'T_AAAA',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('AAAA', 'planfail.nas', {
+          ipv6Address: '{ipv6Addr}',
+          remark: 'EdgeLink Plan Fail App',
+        }),
+      ],
+    },
+  ];
+  state.listStripsContent = true;
+  state.taskDetailFail = true;
+  const plan = await deployLib.planDeploy(readCfgFile(), { parts: ['esa'] });
+  assert.ok(plan.blockingErrors.length >= 1, JSON.stringify(plan.blockingErrors));
+  assert.ok(
+    plan.blockingErrors.some((item) => /Lucky DDNS 不可达：Lucky DDNS 任务明细读取失败（T_(CNAME|AAAA)）：/.test(item)),
+    JSON.stringify(plan.blockingErrors),
+  );
+  assert.equal(
+    plan.ddns.update.some((item) => item.appId === 'planfail-app'),
+    false,
+    '明细读取失败不应把已一致记录误报为 update',
+  );
+
+  // 明细响应缺少 task/data：不得回退为无内容的 list 记录
+  state.taskDetailFail = false;
+  state.taskDetailEmpty = true;
+  const emptyPlan = await deployLib.planDeploy(readCfgFile(), { parts: ['esa'] });
+  assert.ok(
+    emptyPlan.blockingErrors.some((item) => /任务明细读取失败（T_(CNAME|AAAA)）：明细记录为空/.test(item)),
+    JSON.stringify(emptyPlan.blockingErrors),
+  );
+  assert.equal(emptyPlan.ddns.update.some((item) => item.appId === 'planfail-app'), false);
+
+  // 明细记录仍无内容：不得当作空内容比对
+  state.taskDetailEmpty = false;
+  state.taskDetailByKey = {
+    T_CNAME: { TaskKey: 'T_CNAME', Records: [{ Key: 'CNAME-planfail.cdn', SyncRecordData: {} }] },
+  };
+  const contentlessPlan = await deployLib.planDeploy(readCfgFile(), { parts: ['esa'] });
+  assert.ok(
+    contentlessPlan.blockingErrors.some((item) => /任务明细读取失败（T_CNAME）：明细缺少记录内容/.test(item)),
+    JSON.stringify(contentlessPlan.blockingErrors),
+  );
+  assert.equal(contentlessPlan.ddns.update.some((item) => item.appId === 'planfail-app'), false);
+});
+
+test('调度自愈后置校验：list 记录无内容且任务明细读取失败时报读取失败，不误报 CNAME 缺失', async () => {
+  const cfg = baseConfig();
+  cfg.scheduler.autoHeal = true;
+  cfg.scheduler.autoHealCooldownSec = 0;
+  cfg.scheduler.maxHealPerRun = 3;
+  cfg.apps = [mkApp('healfail-app', 'healfail', { name: 'Heal Fail App', luckyEnabled: false, esaEnabled: true })];
+  writeCfg(cfg);
+  state.rules = [gatewayRule([])];
+  state.esaRecords = [
+    esaRecordRaw(
+      'healfail.cdn.alanmaster.top',
+      'old.nas.alanmaster.top',
+      'healfail.cdn.alanmaster.top.a1.inittt.com',
+    ),
+  ];
+  state.esaCertificates = [esaCert(new Date(Date.now() + 60 * DAY).toISOString(), ['*.cdn.alanmaster.top'])];
+  state.tasks = [
+    {
+      TaskKey: 'T_CNAME',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('CNAME', 'healfail.cdn', {
+          CNAMEContent: 'healfail.cdn.alanmaster.top.a1.inittt.com',
+          remark: 'EdgeLink Heal Fail App',
+        }),
+      ],
+    },
+    {
+      TaskKey: 'T_AAAA',
+      DNS: { Name: 'alidns' },
+      Records: [
+        nestedRecord('AAAA', 'healfail.nas', {
+          ipv6Address: '{ipv6Addr}',
+          remark: 'EdgeLink Heal Fail App',
+        }),
+      ],
+    },
+  ];
+  state.listStripsContent = true;
+  // 自愈写入时读取明细成功（前 2 次），后置校验时明细读取失败
+  state.taskDetailFailAfter = 2;
+  const result = await scheduler.runOnce('audit');
+  assert.equal(result.issues, 1, JSON.stringify(result.details));
+  assert.equal(result.healed, 0);
+  assert.equal(result.errors.length, 1, JSON.stringify(result.errors));
+  assert.match(result.errors[0], /Lucky DDNS 任务明细读取失败（T_(CNAME|AAAA)）/);
+  assert.doesNotMatch(result.errors[0], /当前 （缺失）/);
+  assert.equal(
+    state.esaRecords.find((rec) => rec.recordName === 'healfail.cdn.alanmaster.top').data.value,
+    'healfail.nas.alanmaster.top',
+  );
+  // 写入阶段 CNAME 与 AAAA 均成功落盘，仅后置校验的明细读取失败
+  assert.equal(remarkBySub('CNAME', 'healfail.cdn'), 'EdgeLink Heal Fail App');
+  assert.equal(remarkBySub('AAAA', 'healfail.nas'), 'EdgeLink Heal Fail App');
 });
 
 // ======================== B9：单应用诊断 stepEsa 全校验回源 ========================

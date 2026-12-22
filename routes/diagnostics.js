@@ -14,7 +14,7 @@ const {
 } = require('../lib/normalize');
 const { getEsaClient, esaListDomains, esaListCertificates } = require('../lib/esa');
 const { alidnsListRecords } = require('../lib/alidns');
-const { getLuckyDdnsTasks, readRecordDetail, parseSyncRecord, ddnsRemarkForApp } = require('../lib/ddns');
+const { getLuckyDdnsTasks, getLuckyDdnsTasksWithSession, hydrateDdnsTasks, readRecordDetail, parseSyncRecord, ddnsRemarkForApp } = require('../lib/ddns');
 const { enableEsaDomain, withDeployLock } = require('../lib/deploy');
 const { getLuckyRules, findGatewayRule, managedProxyKey, luckyLogin, luckyRequest } = require('../lib/lucky');
 const { matchLuckyCert, daysLeftOf } = require('../lib/certs');
@@ -305,8 +305,11 @@ async function stepDdns(app, config) {
     return { status: 'skip', detail: '未配置 Lucky 凭据，跳过 DDNS 检查', fixable: false, fixAction: null };
   }
   let tasks;
+  let ddnsSession = null;
   try {
-    tasks = await getLuckyDdnsTasks(config);
+    const listed = await getLuckyDdnsTasksWithSession(config);
+    tasks = listed.tasks;
+    ddnsSession = { baseUrl: listed.baseUrl, token: listed.token };
   } catch (error) {
     return {
       status: 'fail',
@@ -330,6 +333,31 @@ async function stepDdns(app, config) {
   } else if (app.prefix) {
     cdnSub = `${app.prefix}.cdn`;
     cdnFull = root ? `${cdnSub}.${root}` : cdnSub;
+  }
+  // list 端点记录不含内容字段，按 Key 从任务明细补全 CNAME/AAAA 内容（复用 list 登录会话）。
+  // 只补全与本应用相关的任务，避免无关任务的明细读取失败拖累本应用诊断；
+  // 明细读取失败时报告读取失败，不把无内容字段的 list 记录误判为 CNAME 为空
+  const cdnSubLc = cdnSub.toLowerCase();
+  const cdnFullLc = cdnFull.toLowerCase();
+  const nasSubLc = nasSub.toLowerCase();
+  const nasFullLc = nasFull.toLowerCase();
+  const isRelevantTask = (task) =>
+    (Array.isArray(task?.Records) ? task.Records : []).some((record) => {
+      const d = readRecordDetail(record);
+      const matchCdn = !!cdnSubLc && (d.subDomainName === cdnSubLc || d.fullDomainName === cdnFullLc);
+      const matchNas = !!nasSubLc && (d.subDomainName === nasSubLc || d.fullDomainName === nasFullLc);
+      return matchCdn || matchNas;
+    });
+  try {
+    const relevantTasks = (Array.isArray(tasks) ? tasks : []).filter(isRelevantTask);
+    tasks = await hydrateDdnsTasks(config, relevantTasks, { session: ddnsSession });
+  } catch (error) {
+    return {
+      status: 'fail',
+      detail: error.message,
+      fixable: true,
+      fixAction: 'deploy',
+    };
   }
   const records = [];
   for (const task of Array.isArray(tasks) ? tasks : []) {

@@ -39,6 +39,8 @@ const state = {
   ddnsPuts: [],
   ddnsManualSyncs: [],
   ddnsFail: false,
+  ddnsDetailFail: false,
+  ddnsDetailFailKeys: [],
   ssl: [],
   sslFail: false,
   probeStatus: {}, // host -> status | 'timeout' | 'error'
@@ -189,7 +191,9 @@ async function mockFetch(url, opts = {}) {
     payload = state.ddnsFail ? { ret: 1, msg: 'DDNS 任务读取失败' } : { ret: 0, data: state.tasks };
   } else if (/^\/api\/ddns\/task\//.test(api) && method === 'GET') {
     const key = decodeURIComponent(api.split('/').pop());
-    payload = { ret: 0, task: state.taskDetailByKey[key] || { TaskKey: key, Records: [] } };
+    payload = state.ddnsDetailFail || state.ddnsDetailFailKeys.includes(key)
+      ? { ret: 1, msg: '任务明细读取失败' }
+      : { ret: 0, task: state.taskDetailByKey[key] || { TaskKey: key, Records: [] } };
   } else if (api === '/api/ddns' && method === 'PUT') {
     state.ddnsPuts.push({ key: u.searchParams.get('key'), body });
     payload = { ret: 0 };
@@ -412,6 +416,8 @@ beforeEach(() => {
   state.ddnsPuts = [];
   state.ddnsManualSyncs = [];
   state.ddnsFail = false;
+  state.ddnsDetailFail = false;
+  state.ddnsDetailFailKeys = [];
   state.ssl = [];
   state.sslFail = false;
   state.probeStatus = {};
@@ -722,6 +728,177 @@ test('ddns：缺少 CNAME → fail fixable esa-cname-fix；仅缺 AAAA → warn 
   ddnsStep = stepOf(r.data, 'ddns');
   assert.equal(ddnsStep.status, 'ok');
   assert.equal(ddnsStep.fixable, false);
+});
+
+test('ddns：真实 Lucky list 记录不含内容字段时按 Key 从任务明细补全，不误报空 CNAME', async () => {
+  fullHealthyFixture();
+  // 真实 /api/ddnstasklist 的 Records 只有扁平字段（无 SyncRecordData / CNAMEContent / fullDomainName），
+  // 内容需查 /api/ddns/task/:key 明细（SyncRecordData）
+  state.tasks = [
+    {
+      TaskKey: 'T_CNAME',
+      DNS: { Name: 'alidns' },
+      Records: [
+        { Key: 'c-1', Type: 'CNAME', DomainName: 'alanmaster.top', SubDomain: 'appone.cdn', Remark: 'EdgeLink App One', Line: '', Enable: true },
+      ],
+    },
+    {
+      TaskKey: 'T_AAAA',
+      DNS: { Name: 'alidns' },
+      Records: [
+        { Key: 'a-1', Type: 'AAAA', DomainName: 'alanmaster.top', SubDomain: 'appone.nas', Remark: 'EdgeLink App One', Line: '', Enable: true },
+      ],
+    },
+  ];
+  state.taskDetailByKey = {
+    T_CNAME: {
+      TaskKey: 'T_CNAME',
+      Records: [
+        {
+          Key: 'c-1',
+          SyncRecordData: {
+            type: 'CNAME',
+            DomainName: 'alanmaster.top',
+            SubDomainName: 'appone.cdn',
+            fullDomainName: 'appone.cdn.alanmaster.top',
+            CNAMEContent: 'appone.cdn.alanmaster.top.a1.inittt.com',
+            remark: '',
+          },
+        },
+      ],
+    },
+    T_AAAA: {
+      TaskKey: 'T_AAAA',
+      Records: [
+        {
+          Key: 'a-1',
+          SyncRecordData: {
+            type: 'AAAA',
+            DomainName: 'alanmaster.top',
+            SubDomainName: 'appone.nas',
+            fullDomainName: 'appone.nas.alanmaster.top',
+            ipv6Address: '{ipv6Addr}',
+            remark: '',
+          },
+        },
+      ],
+    },
+  };
+  let r = await diagnose('app-1');
+  let ddnsStep = stepOf(r.data, 'ddns');
+  assert.equal(ddnsStep.status, 'ok', `list 记录无内容时不应误报：${JSON.stringify(ddnsStep)}`);
+  assert.equal(ddnsStep.fixable, false);
+
+  // 明细里的 CNAME 指向旧节点时仍应 fail，并报告实际值（取自明细内容）
+  state.taskDetailByKey.T_CNAME.Records[0].SyncRecordData.CNAMEContent = 'old.cdn.alanmaster.top';
+  r = await diagnose('app-1');
+  ddnsStep = stepOf(r.data, 'ddns');
+  assert.equal(ddnsStep.status, 'fail');
+  assert.equal(ddnsStep.fixable, true);
+  assert.equal(ddnsStep.fixAction, 'esa-cname-fix');
+  assert.match(ddnsStep.detail, /old\.cdn\.alanmaster\.top/);
+  assert.match(ddnsStep.detail, /appone\.cdn\.alanmaster\.top\.a1\.inittt\.com/);
+});
+
+test('ddns：list 记录无内容且任务明细读取失败/为空时报读取失败，不误报 CNAME 为空', async () => {
+  fullHealthyFixture();
+  state.tasks = [
+    {
+      TaskKey: 'T_CNAME',
+      DNS: { Name: 'alidns' },
+      Records: [
+        { Key: 'c-1', Type: 'CNAME', DomainName: 'alanmaster.top', SubDomain: 'appone.cdn', Remark: 'EdgeLink App One', Line: '', Enable: true },
+      ],
+    },
+  ];
+  // 明细接口失败
+  state.ddnsDetailFail = true;
+  let r = await diagnose('app-1');
+  let ddnsStep = stepOf(r.data, 'ddns');
+  assert.equal(ddnsStep.status, 'fail', JSON.stringify(ddnsStep));
+  assert.equal(ddnsStep.fixable, true);
+  assert.equal(ddnsStep.fixAction, 'deploy', '读取失败不应建议 esa-cname-fix');
+  assert.match(ddnsStep.detail, /明细读取失败/);
+  assert.doesNotMatch(ddnsStep.detail, /CNAME 指向/);
+
+  // 明细接口成功但返回空记录
+  state.ddnsDetailFail = false;
+  r = await diagnose('app-1');
+  ddnsStep = stepOf(r.data, 'ddns');
+  assert.equal(ddnsStep.status, 'fail', JSON.stringify(ddnsStep));
+  assert.equal(ddnsStep.fixAction, 'deploy');
+  assert.match(ddnsStep.detail, /明细记录为空/);
+  assert.doesNotMatch(ddnsStep.detail, /CNAME 指向/);
+});
+
+test('ddns：无关任务的明细读取失败不影响本应用诊断（仅补全相关任务）', async () => {
+  fullHealthyFixture();
+  state.tasks = [
+    {
+      TaskKey: 'T_CNAME',
+      DNS: { Name: 'alidns' },
+      Records: [
+        { Key: 'c-1', Type: 'CNAME', DomainName: 'alanmaster.top', SubDomain: 'appone.cdn', Remark: 'EdgeLink App One', Line: '', Enable: true },
+      ],
+    },
+    {
+      TaskKey: 'T_AAAA',
+      DNS: { Name: 'alidns' },
+      Records: [
+        { Key: 'a-1', Type: 'AAAA', DomainName: 'alanmaster.top', SubDomain: 'appone.nas', Remark: 'EdgeLink App One', Line: '', Enable: true },
+      ],
+    },
+    {
+      TaskKey: 'T_OTHER',
+      DNS: { Name: 'alidns' },
+      Records: [
+        { Key: 'o-1', Type: 'CNAME', DomainName: 'alanmaster.top', SubDomain: 'unrelated.cdn', Remark: 'Other', Line: '', Enable: true },
+      ],
+    },
+  ];
+  state.taskDetailByKey = {
+    T_CNAME: {
+      TaskKey: 'T_CNAME',
+      Records: [
+        {
+          Key: 'c-1',
+          SyncRecordData: {
+            type: 'CNAME',
+            DomainName: 'alanmaster.top',
+            SubDomainName: 'appone.cdn',
+            fullDomainName: 'appone.cdn.alanmaster.top',
+            CNAMEContent: 'appone.cdn.alanmaster.top.a1.inittt.com',
+            remark: '',
+          },
+        },
+      ],
+    },
+    T_AAAA: {
+      TaskKey: 'T_AAAA',
+      Records: [
+        {
+          Key: 'a-1',
+          SyncRecordData: {
+            type: 'AAAA',
+            DomainName: 'alanmaster.top',
+            SubDomainName: 'appone.nas',
+            fullDomainName: 'appone.nas.alanmaster.top',
+            ipv6Address: '{ipv6Addr}',
+            remark: '',
+          },
+        },
+      ],
+    },
+  };
+  state.ddnsDetailFailKeys = ['T_OTHER'];
+  const r = await diagnose('app-1');
+  const ddnsStep = stepOf(r.data, 'ddns');
+  assert.equal(ddnsStep.status, 'ok', `无关任务明细失败不应拖累本应用：${JSON.stringify(ddnsStep)}`);
+  assert.equal(
+    state.fetchCalls.some((c) => c.api === '/api/ddns/task/T_OTHER'),
+    false,
+    '无关任务不应请求明细',
+  );
 });
 
 // ======================== 6. 证书步骤 ========================

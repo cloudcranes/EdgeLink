@@ -1,7 +1,14 @@
 // Lucky DDNS 业务路由：任务 / nas 通配 / 记录维护 / 残留清理 / TXT
 const { readConfig } = require('../lib/config');
 const { luckyLogin, luckyRequest } = require('../lib/lucky');
-const { getLuckyDdnsTasks, createNasDdnsTask, addDdnsRecord, validateDdnsSubDomain } = require('../lib/ddns');
+const {
+  getLuckyDdnsTasks,
+  getTaskDetailRecords,
+  extractRecordContent,
+  createNasDdnsTask,
+  addDdnsRecord,
+  validateDdnsSubDomain,
+} = require('../lib/ddns');
 const { withDeployLock } = require('../lib/deploy');
 const { alidnsListRecords, alidnsDeleteRecord } = require('../lib/alidns');
 const { pushServerLog } = require('../lib/logs');
@@ -32,29 +39,6 @@ function requireConfiguredRoot(config) {
     throw error;
   }
   return root;
-}
-
-// 取一个 task 的明细 records（含 SyncRecordData.content）
-async function getTaskDetailRecords(config, taskKey) {
-  if (!taskKey) return [];
-  try {
-    const { baseUrl, token } = await luckyLogin(config);
-    const detail = await luckyRequest(baseUrl, token, 'GET', `/api/ddns/task/${taskKey}`);
-    const task = detail.task || detail.data || {};
-    return task.Records || [];
-  } catch {
-    return [];
-  }
-}
-
-// 提取记录值（CNAMEContent / IPv6Addr / Value / content，兼容旧版 Lucky）
-function extractRecordContent(r) {
-  if (!r) return '';
-  const srd = r.SyncRecordData && typeof r.SyncRecordData === 'object' ? r.SyncRecordData : null;
-  return (
-    srd?.CNAMEContent || srd?.ipv6Address || srd?.Value || srd?.content ||
-    r.CNAMEContent || r.Value || r.Content || r.content || ''
-  );
 }
 
 function register(app) {
