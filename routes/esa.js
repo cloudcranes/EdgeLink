@@ -1,16 +1,20 @@
 // ESA 业务路由：域名加速开关 / 证书 / 规则 / 站点 / 记录编辑与删除 / 部署预检
 const { ListRecordsRequest, UpdateRecordRequest } = require('@alicloud/esa20240910');
-const { ESA_RULE_PREFIX } = require('../lib/constants');
-const { readConfig, mergeConfig } = require('../lib/config');
+const { ESA_RULE_PREFIX, DOMAIN_RE } = require('../lib/constants');
+const { readConfig, mergeCandidateConfig } = require('../lib/config');
+const {
+  authHasScope,
+  isTokenAppRestricted,
+  assertTokenAppAccess,
+} = require('../middleware/scopes');
 const {
   normalizeDomain,
-  certificateCoversDomain,
   cdnDomainOf,
   nasDomainOf,
   frontHostsOf,
   isCustomDomainManaged,
 } = require('../lib/normalize');
-const { luckyLogin, luckyRequest } = require('../lib/lucky');
+const { luckyLogin, luckyRequest, getLuckyRules } = require('../lib/lucky');
 const {
   getEsaClient,
   esaListSites,
@@ -19,12 +23,87 @@ const {
   esaListDomains,
   esaListCertificates,
 } = require('../lib/esa');
-const { getLuckyDdnsTasks, hasNasDdnsRecords, parseSyncRecord } = require('../lib/ddns');
-const { enableEsaDomain, disableEsaDomain, deleteDdnsRecords } = require('../lib/deploy');
+const { getLuckyDdnsTasks, hasNasDdnsRecords, ddnsRemarkForApp } = require('../lib/ddns');
+const { enableEsaDomain, disableEsaDomain, deleteDdnsRecords, withDeployLock } = require('../lib/deploy');
 const { pushServerLog } = require('../lib/logs');
 const { asyncHandler } = require('../utils/http');
 const { appendOperation, actorOf } = require('../lib/oplog');
-const { daysLeftOf } = require('../lib/certs');
+const { daysLeftOf, findCoveringEsaCerts, matchLuckyCert } = require('../lib/certs');
+
+function badRequest(message) {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+}
+
+function forbiddenError(message) {
+  const error = new Error(message);
+  error.status = 403;
+  return error;
+}
+
+function notFoundError(message) {
+  const error = new Error(message);
+  error.status = 404;
+  return error;
+}
+
+// FE-3：预检用真实前端主机集合。
+// legacy/customDomain 应用（空 prefix + externalDomain/customDomain）由 frontHostsOf 给出真实主机；
+// 历史数据中 prefix 本身是完整域名（含点）且无 customDomain/externalDomain 时，
+// 不能再拼接 {prefix}.cdn.{root} 造成双后缀，直接以 prefix 作为主机。
+function frontHostsForPrecheck(app, config) {
+  const hosts = frontHostsOf(app, config).map((host) => normalizeDomain(host)).filter(Boolean);
+  const prefix = normalizeDomain(app && app.prefix);
+  const hasCustom = !!normalizeDomain(app && app.customDomain);
+  const hasExternal = !!normalizeDomain(app && app.externalDomain);
+  if (prefix && prefix.includes('.') && !hasCustom && !hasExternal) {
+    return [prefix];
+  }
+  return hosts;
+}
+
+// FE-3：预检 Lucky SSL 目标主机；历史带点 prefix 且无 originDomain 时不再拼双后缀。
+function nasTargetForPrecheck(app, config) {
+  const nas = normalizeDomain(nasDomainOf(app, config));
+  const prefix = normalizeDomain(app && app.prefix);
+  const root = normalizeDomain(config && config.esa && config.esa.rootDomain);
+  if (prefix && prefix.includes('.') && !String((app && app.originDomain) || '').trim() && root && nas === `${prefix}.nas.${root}`) {
+    return '';
+  }
+  return nas;
+}
+
+// 按域名反查托管应用；受限令牌必须能解析且命中授权范围
+function resolveAppByDomain(config, domain) {
+  const target = normalizeDomain(domain);
+  if (!target) return null;
+  return (
+    (config.apps || []).find((app) => normalizeDomain(cdnDomainOf(app, config)) === target) || null
+  );
+}
+
+function isSingleDomainLabel(value) {
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
+}
+
+function collectRuleDomains(rules) {
+  const domains = new Set();
+  for (const rule of Array.isArray(rules) ? rules : []) {
+    if (!rule) continue;
+    for (const value of Array.isArray(rule.Domains) ? rule.Domains : []) {
+      const d = normalizeDomain(value);
+      if (d) domains.add(d);
+    }
+    for (const proxy of Array.isArray(rule.ProxyList) ? rule.ProxyList : []) {
+      for (const value of Array.isArray(proxy && proxy.Domains) ? proxy.Domains : []) {
+        const d = normalizeDomain(value);
+        if (d) domains.add(d);
+      }
+    }
+  }
+  return domains;
+}
 
 // 解析证书 notAfter（秒/毫秒时间戳或日期字符串）；无法解析返回 null（不阻断旧数据）
 function certNotAfterMs(value) {
@@ -41,11 +120,29 @@ function certNotAfterMs(value) {
 function register(app) {
   app.post(
     '/api/esa/domain/toggle',
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res) => withDeployLock(async () => {
       const config = readConfig();
-      const domain = normalizeDomain(req.body.domain);
-      const proxied = !!req.body.value;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const domain = normalizeDomain(body.domain);
+      const proxied = !!body.value;
       if (!domain) throw new Error('缺少域名');
+      if (isTokenAppRestricted(req)) {
+        // 受限令牌：显式 appId 必须授权；域名必须能解析到托管应用且该应用已授权
+        const explicitAppId =
+          body.appId !== undefined && body.appId !== null ? String(body.appId).trim() : '';
+        if (explicitAppId) {
+          const explicitApp = (config.apps || []).find((app) => app.id === explicitAppId);
+          if (!explicitApp) {
+            throw forbiddenError('权限不足：该 API Token 未授权访问该应用（找不到目标应用）');
+          }
+          assertTokenAppAccess(req, explicitApp.id);
+        }
+        const targetApp = resolveAppByDomain(config, domain);
+        if (!targetApp) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该加速域名（无法确定应用）');
+        }
+        assertTokenAppAccess(req, targetApp.id);
+      }
       const client = getEsaClient(config.esa);
       const siteId = Number(config.esa.siteId);
       if (!siteId) throw new Error('请先选择 ESA 站点');
@@ -92,7 +189,7 @@ function register(app) {
         actor,
       });
       res.json({ ok: true, message });
-    }),
+    })),
   );
 
   app.get(
@@ -116,16 +213,44 @@ function register(app) {
     asyncHandler(async (req, res) => {
       const config = readConfig();
       const rootDomain = String(config.esa?.rootDomain || '').trim().toLowerCase();
-      const prefix = String(req.query.prefix || '').trim().toLowerCase();
+      const rawPrefix = String(req.query.prefix || '').trim().toLowerCase();
+      const prefix = normalizeDomain(rawPrefix) || rawPrefix;
+      const appIdParam =
+        req.query.appId !== undefined && req.query.appId !== null
+          ? String(req.query.appId).trim()
+          : '';
+      const apps = Array.isArray(config.apps) ? config.apps : [];
+      let matchedApp = null;
+      let displayPrefix = prefix;
+
+      // FE-3：显式 appId 优先（legacy/customDomain/空前缀应用无法靠 prefix 定位）；
+      // 仅 prefix 时先按 prefix 精确匹配，再按各应用真实前端主机匹配；
+      // 仍未命中且是完整域名（含点）则报中文 404，绝不回退拼接 {prefix}.cdn.{root} 双后缀；
+      // 单级前缀（无点）保持旧回退行为。
+      if (appIdParam) {
+        matchedApp = apps.find((a) => String(a && a.id) === appIdParam) || null;
+        if (!matchedApp) throw notFoundError(`找不到应用: ${appIdParam}`);
+        if (!displayPrefix) displayPrefix = normalizeDomain(matchedApp.prefix || '');
+      } else if (prefix) {
+        matchedApp = apps.find((a) => normalizeDomain(a && a.prefix) === prefix) || null;
+        if (!matchedApp) {
+          matchedApp =
+            apps.find((a) => frontHostsForPrecheck(a, config).includes(prefix)) || null;
+        }
+        if (!matchedApp && prefix.includes('.')) {
+          throw notFoundError(`未找到匹配域名 ${prefix} 的应用，无法确定预检主机`);
+        }
+      }
+
       const result = {
-        prefix,
+        prefix: displayPrefix,
         rootDomain,
         dns: { ok: false, message: '' },
         luckySsl: { ok: false, message: '' },
         esaSsl: { ok: false, message: '', error: '' },
         ready: false,
       };
-      if (!prefix || !rootDomain) {
+      if (!rootDomain || (!matchedApp && !displayPrefix)) {
         result.dns.message = '缺少域名前缀或站点根域';
         return res.json({ ok: true, precheck: result });
       }
@@ -137,25 +262,26 @@ function register(app) {
           result.dns.ok = true;
           result.dns.message = `主域 ${rootDomain} 下已有 nas 子域 DDNS 记录`;
         } else {
-          result.dns.message = `主域 ${rootDomain} 下尚未发现 nas 子域 DDNS 记录，请到 Lucky 后台 DDNS 任务中添加（如 ${prefix}.nas.${rootDomain} 的 AAAA 记录）`;
+          const nasExample = matchedApp
+            ? nasTargetForPrecheck(matchedApp, config) ||
+              (displayPrefix ? `${displayPrefix}.nas.${rootDomain}` : `*.nas.${rootDomain}`)
+            : `${displayPrefix}.nas.${rootDomain}`;
+          result.dns.message = `主域 ${rootDomain} 下尚未发现 nas 子域 DDNS 记录，请到 Lucky 后台 DDNS 任务中添加（如 ${nasExample} 的 AAAA 记录）`;
         }
       } catch (error) {
         result.dns.message = `DDNS 检查失败：${error.message}`;
       }
 
-      // Lucky SSL：检查 *.nas.{root} 证书
+      // Lucky SSL：优先检查应用具体 {prefix}.nas.{root}（legacy 用 originDomain），无匹配应用时回退 *.nas.{root}
+      // 复用共享匹配：SAN/Remark + 单级通配覆盖（v2.27.2 SAN 常空，靠 Remark 兜底）
       try {
         const { baseUrl, token } = await luckyLogin(config);
         const data = await luckyRequest(baseUrl, token, 'GET', '/api/ssl');
         const list = data.list || [];
-        const target = `*.nas.${rootDomain}`;
-        const found = list.find((cert) => {
-          const ext = parseSyncRecord(cert.ExtParams) || {};
-          const info = parseSyncRecord(cert.CertsInfo) || {};
-          const sans = [...(ext.SubDomainList || []), ...(info.SAN ? [info.SAN] : [])];
-          return sans.some((s) => String(s).toLowerCase() === target);
-        });
-        if (found) {
+        const matchedNas = matchedApp ? nasTargetForPrecheck(matchedApp, config) : '';
+        const target = matchedNas || `*.nas.${rootDomain}`;
+        const match = matchLuckyCert(list, target, Date.now());
+        if (match.matched) {
           result.luckySsl.ok = true;
           result.luckySsl.message = `${target} SSL 证书已就绪`;
         } else {
@@ -165,15 +291,23 @@ function register(app) {
         result.luckySsl.message = `Lucky SSL 检查失败：${error.message}`;
       }
 
-      // ESA SSL：逐 host 检查覆盖证书（customDomain 应用用 frontHostsOf，缺省回退 *.cdn.{root}）
+      // ESA SSL：逐 host 检查覆盖证书（customDomain/legacy 应用用 frontHostsForPrecheck，缺省单级前缀回退 *.cdn.{root}）
       const siteId = Number(config.esa.siteId);
       if (siteId) {
         try {
           const client = getEsaClient(config.esa);
-          const matchedApp =
-            (config.apps || []).find((a) => normalizeDomain(a.prefix) === prefix) || null;
-          const matchedHosts = matchedApp ? frontHostsOf(matchedApp, config) : [];
-          const cdnHosts = matchedHosts.length > 0 ? matchedHosts : [`${prefix}.cdn.${rootDomain}`];
+          const matchedHosts = matchedApp ? frontHostsForPrecheck(matchedApp, config) : [];
+          const cdnHosts =
+            matchedHosts.length > 0
+              ? matchedHosts
+              : displayPrefix && !displayPrefix.includes('.')
+                ? [`${displayPrefix}.cdn.${rootDomain}`]
+                : [];
+          if (cdnHosts.length === 0) {
+            result.esaSsl.message = '应用未配置可用于检查的外网域名';
+            result.ready = false;
+            return res.json({ ok: true, precheck: result });
+          }
           const allCdnRoot = cdnHosts.every((host) => host.endsWith(`.cdn.${rootDomain}`));
           const cdnKeyword = allCdnRoot ? `*.cdn.${rootDomain}` : '';
           const certs = await esaListCertificates(client, siteId, cdnKeyword);
@@ -183,10 +317,7 @@ function register(app) {
           const readyHosts = [];
           const validCerts = [];
           for (const cdnExact of cdnHosts) {
-            const covering = (Array.isArray(certs) ? certs : []).filter((c) => {
-              if (!Array.isArray(c.sans)) return false;
-              return c.sans.some((s) => certificateCoversDomain(s, cdnExact));
-            });
+            const covering = findCoveringEsaCerts(certs, cdnExact);
             if (covering.length === 0) {
               missingHosts.push(cdnExact);
               continue;
@@ -284,8 +415,11 @@ function register(app) {
     '/api/esa/sites',
     asyncHandler(async (req, res) => {
       const current = readConfig();
-      // 前端 api.loadSites(config) 发送 { config }，需优先解包候选配置
-      const candidate = mergeConfig(current, req.body?.config || req.body || {});
+      // 前端 api.loadSites(config) 发送 { config }，需优先解包候选配置；
+      // 非 admin 候选配置不得覆盖已保存 ESA 凭据/站点/根域等敏感字段（A1）
+      const candidate = mergeCandidateConfig(current, req.body?.config || req.body || {}, {
+        allowPrivileged: authHasScope(req, 'admin'),
+      });
       const sites = await esaListSites(candidate.esa);
       res.json({ ok: true, sites });
     }),
@@ -294,20 +428,24 @@ function register(app) {
   // 创建 ESA 加速域名记录 + 同步 alidns CNAME（enable-domain 与巡检修复共用）
   app.post(
     '/api/esa/enable-domain',
-    asyncHandler(async (req, res) => {
-      const config = mergeConfig(readConfig(), req.body.config || req.body);
-      const siteId = Number(config.esa.siteId);
-      if (!siteId) {
-        throw new Error('请先选择 ESA 站点');
-      }
+    asyncHandler(async (req, res) => withDeployLock(async () => {
+      // A3：仅使用已保存配置，忽略请求体中的 esa 配置，避免以候选 rootDomain/siteId/凭据越权开域名
+      const config = readConfig();
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
       const rootDomain = normalizeDomain(config.esa?.rootDomain || '');
-      const bodyPrefix = normalizeDomain(req.body.prefix);
-      const matchedApp = bodyPrefix
+      const bodyPrefix = normalizeDomain(body.prefix);
+      const explicitAppId =
+        body.appId !== undefined && body.appId !== null ? String(body.appId).trim() : '';
+      const explicitApp = explicitAppId
+        ? (config.apps || []).find((a) => a.id === explicitAppId) || null
+        : null;
+      const prefixApp = bodyPrefix
         ? (config.apps || []).find((a) => normalizeDomain(a.prefix) === bodyPrefix) || null
         : null;
+      const matchedApp = prefixApp || explicitApp;
       // 显式 body.domain 优先（显式域名覆盖）；其次显式 body.customDomain；缺省按 prefix 匹配应用（customDomain 优先）
-      const bodyCustomDomain = normalizeDomain(req.body.customDomain);
-      let domain = normalizeDomain(req.body.domain);
+      const bodyCustomDomain = normalizeDomain(body.customDomain);
+      let domain = normalizeDomain(body.domain);
       if (!domain) {
         if (bodyCustomDomain) {
           domain = bodyCustomDomain;
@@ -317,7 +455,7 @@ function register(app) {
           domain = `${bodyPrefix}.cdn.${rootDomain}`;
         }
       }
-      let target = normalizeDomain(req.body.target);
+      let target = normalizeDomain(body.target);
       if (!target) {
         if (matchedApp) {
           target = normalizeDomain(nasDomainOf(matchedApp, config));
@@ -325,15 +463,107 @@ function register(app) {
           target = `${bodyPrefix}.nas.${rootDomain}`;
         }
       }
+      const appByDomain = domain ? resolveAppByDomain(config, domain) : null;
+      if (isTokenAppRestricted(req)) {
+        // 受限令牌：显式 appId / prefix / 域名任一可解析目标都必须存在且已授权；
+        // 最终必须落到某个已授权的托管应用，无法解析（如手工域名）一律 403
+        if (explicitAppId) {
+          if (!explicitApp) {
+            throw forbiddenError('权限不足：该 API Token 未授权访问该应用（找不到目标应用）');
+          }
+          assertTokenAppAccess(req, explicitApp.id);
+        }
+        if (bodyPrefix) {
+          if (!prefixApp) {
+            throw forbiddenError('权限不足：该 API Token 未授权访问该应用（无法确定前缀对应应用）');
+          }
+          assertTokenAppAccess(req, prefixApp.id);
+        }
+        if (!appByDomain) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该加速域名（无法确定应用）');
+        }
+        assertTokenAppAccess(req, appByDomain.id);
+        if (matchedApp) assertTokenAppAccess(req, matchedApp.id);
+      }
+      // 站点/根域检查放在应用授权之后：受限令牌即使配置不完整也先得到明确的 403 授权错误
+      const siteId = Number(config.esa.siteId);
+      if (!siteId) {
+        throw badRequest('请先选择 ESA 站点');
+      }
+      if (!rootDomain) {
+        throw badRequest('未配置站点根域（esa.rootDomain），拒绝开启 ESA 加速域名');
+      }
       if (!domain || !target) {
-        throw new Error('缺少域名或回源目标');
+        throw badRequest('缺少域名或回源目标');
+      }
+      // 加速域名必须是配置根域下的单级 .cdn 子域（<前缀>.cdn.<root>）或托管应用的根域内自定义域名，
+      // 拒绝通配符/多级/域外
+      if (domain.includes('*')) {
+        throw badRequest('加速域名不能为通配符域名');
+      }
+      if (target.includes('*')) {
+        throw badRequest('回源目标不能为通配符域名');
+      }
+      if (domain === rootDomain || !domain.endsWith(`.${rootDomain}`)) {
+        throw badRequest(`加速域名仅允许位于配置根域 ${rootDomain} 下`);
+      }
+      const managedCustomDomain =
+        !!(
+          appByDomain &&
+          String(appByDomain.customDomain || '').trim() &&
+          isCustomDomainManaged(appByDomain, config) &&
+          normalizeDomain(appByDomain.customDomain) === domain
+        );
+      const relative = domain.slice(0, -(rootDomain.length + 1));
+      const relativeParts = relative.split('.');
+      const isCdnDomain =
+        relativeParts.length === 2 &&
+        relativeParts[1] === 'cdn' &&
+        isSingleDomainLabel(relativeParts[0]);
+      if (!isCdnDomain && !managedCustomDomain) {
+        throw badRequest(`加速域名仅允许单级子域 <前缀>.cdn.${rootDomain} 或托管应用的自定义域名`);
+      }
+      const domainLabel = relativeParts[0];
+      if (!DOMAIN_RE.test(target)) {
+        throw badRequest('回源目标不是合法域名');
+      }
+      if (target === rootDomain || !target.endsWith(`.${rootDomain}`)) {
+        throw badRequest(`回源目标仅允许位于配置根域 ${rootDomain} 下`);
+      }
+      // 回源目标必须与托管应用派生回源一致，或命中对应 Lucky 反代规则
+      if (appByDomain) {
+        const expectedTarget = normalizeDomain(nasDomainOf(appByDomain, config));
+        if (!expectedTarget || target !== expectedTarget) {
+          throw badRequest(
+            `回源目标与应用 ${appByDomain.prefix || appByDomain.id || ''} 不匹配，应为 ${expectedTarget || '应用派生回源域名'}`,
+          );
+        }
+      } else {
+        if (!isCdnDomain) {
+          throw badRequest('未找到与该加速域名对应的托管应用或 Lucky 规则');
+        }
+        let ruleDomains = new Set();
+        try {
+          const { rules } = await getLuckyRules(config);
+          ruleDomains = collectRuleDomains(rules);
+        } catch (error) {
+          throw badRequest(`无法查询 Lucky 规则校验回源目标：${error && error.message ? error.message : String(error)}`);
+        }
+        const targetLabel = target.split('.')[0];
+        if (!ruleDomains.has(target) || targetLabel !== domainLabel) {
+          throw badRequest('回源目标未关联到对应的 Lucky 规则');
+        }
       }
       const startedAt = Date.now();
       const actor = actorOf(req);
       const opTarget = { domain };
       let result;
       try {
-        result = await enableEsaDomain(config, domain, target, req.body.remark || '');
+        // B8：显式 remark 优先；未指定时按托管应用统一 EdgeLink 备注，保证后续 plan 收敛
+        const remarkApp = appByDomain || matchedApp;
+        const remark =
+          String(body.remark || '').trim() || (remarkApp ? ddnsRemarkForApp(remarkApp) : '');
+        result = await enableEsaDomain(config, domain, target, remark);
       } catch (error) {
         appendOperation({
           action: 'esa_enable_domain',
@@ -398,14 +628,14 @@ function register(app) {
         actor,
       });
       res.json({ ok: true, ...result });
-    }),
+    })),
   );
 
   // 编辑 ESA 加速域名记录（单条）：支持修改回源值/hostPolicy/proxied/ttl/sourceType/bizName
   // ?dryRun=1 返回预览（不真改）
   app.patch(
     '/api/esa/record/:recordId',
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res) => withDeployLock(async () => {
       const config = readConfig();
       const recordId = Number(req.params.recordId);
       if (!Number.isInteger(recordId) || recordId <= 0) {
@@ -468,7 +698,26 @@ function register(app) {
       const currentList = await esaListDomains(client, siteId);
       const current = currentList.find((r) => Number(r.id) === recordId);
       if (!current) {
+        if (isTokenAppRestricted(req)) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该 ESA 记录（无法确定对应应用）');
+        }
         return res.json({ ok: false, error: `未找到 recordId=${recordId} 对应的 ESA 记录`, dryRun });
+      }
+      if (isTokenAppRestricted(req)) {
+        const explicitAppId =
+          body.appId !== undefined && body.appId !== null ? String(body.appId).trim() : '';
+        if (explicitAppId) {
+          const explicitApp = (config.apps || []).find((app) => app.id === explicitAppId);
+          if (!explicitApp) {
+            throw forbiddenError('权限不足：该 API Token 未授权访问该应用（找不到目标应用）');
+          }
+          assertTokenAppAccess(req, explicitApp.id);
+        }
+        const recordApp = resolveAppByDomain(config, current.name);
+        if (!recordApp) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该 ESA 记录（无法确定应用）');
+        }
+        assertTokenAppAccess(req, recordApp.id);
       }
       // ESA 拒绝缺失 data 字段（CNAME 记录的 data.value 是回源地址，必须保留）
       if (!('data' in allowed) && current.value) {
@@ -565,7 +814,7 @@ function register(app) {
         },
         message: 'ESA 记录已更新',
       });
-    }),
+    })),
   );
 
   // 删除单条 ESA 加速域名记录（保留应用，仅删加速域名）
@@ -573,7 +822,7 @@ function register(app) {
   // ?dryRun=1 预览待删项
   app.delete(
     '/api/esa/record/:recordId',
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res) => withDeployLock(async () => {
       const config = readConfig();
       const recordId = Number(req.params.recordId);
       if (!Number.isInteger(recordId) || recordId <= 0) {
@@ -581,6 +830,18 @@ function register(app) {
       }
       const purgeDdns = String(req.query.purgeDdns || '') === '1';
       const dryRun = String(req.query.dryRun || '') === '1';
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      // 受限令牌显式传入 appId 时先校验授权，再访问 ESA
+      if (isTokenAppRestricted(req) && body.appId !== undefined && body.appId !== null) {
+        const explicitAppId = String(body.appId).trim();
+        if (explicitAppId) {
+          const explicitApp = (config.apps || []).find((app) => app.id === explicitAppId);
+          if (!explicitApp) {
+            throw forbiddenError('权限不足：该 API Token 未授权访问该应用（找不到目标应用）');
+          }
+          assertTokenAppAccess(req, explicitApp.id);
+        }
+      }
 
       const client = getEsaClient(config.esa);
       const siteId = Number(config.esa.siteId);
@@ -588,7 +849,27 @@ function register(app) {
       const currentList = await esaListDomains(client, siteId);
       const current = currentList.find((r) => Number(r.id) === recordId);
       if (!current) {
+        if (isTokenAppRestricted(req)) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该 ESA 记录（无法确定对应应用）');
+        }
         return res.json({ ok: false, error: `未找到 recordId=${recordId} 对应的 ESA 记录`, dryRun });
+      }
+      if (isTokenAppRestricted(req)) {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const explicitAppId =
+          body.appId !== undefined && body.appId !== null ? String(body.appId).trim() : '';
+        if (explicitAppId) {
+          const explicitApp = (config.apps || []).find((app) => app.id === explicitAppId);
+          if (!explicitApp) {
+            throw forbiddenError('权限不足：该 API Token 未授权访问该应用（找不到目标应用）');
+          }
+          assertTokenAppAccess(req, explicitApp.id);
+        }
+        const recordApp = resolveAppByDomain(config, current.name);
+        if (!recordApp) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该 ESA 记录（无法确定应用）');
+        }
+        assertTokenAppAccess(req, recordApp.id);
       }
 
       const plan = {
@@ -735,7 +1016,7 @@ function register(app) {
         error: failedText,
         message,
       });
-    }),
+    })),
   );
 }
 

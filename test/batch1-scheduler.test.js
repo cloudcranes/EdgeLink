@@ -354,6 +354,7 @@ test('config：scheduler 默认值与提示一致', () => {
     healthIntervalSec: 120,
     auditIntervalSec: 900,
     certIntervalSec: 86400,
+    backupIntervalSec: 86400,
     autoHeal: false,
     autoHealCooldownSec: 600,
     maxHealPerRun: 3,

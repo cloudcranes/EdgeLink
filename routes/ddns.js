@@ -1,7 +1,8 @@
 // Lucky DDNS 业务路由：任务 / nas 通配 / 记录维护 / 残留清理 / TXT
 const { readConfig } = require('../lib/config');
 const { luckyLogin, luckyRequest } = require('../lib/lucky');
-const { getLuckyDdnsTasks, createNasDdnsTask, addDdnsRecord } = require('../lib/ddns');
+const { getLuckyDdnsTasks, createNasDdnsTask, addDdnsRecord, validateDdnsSubDomain } = require('../lib/ddns');
+const { withDeployLock } = require('../lib/deploy');
 const { alidnsListRecords, alidnsDeleteRecord } = require('../lib/alidns');
 const { pushServerLog } = require('../lib/logs');
 const notify = require('../lib/notify');
@@ -16,6 +17,21 @@ function safeNotify(event, payload) {
   } catch {
     // 通知失败不得阻断 DDNS 操作
   }
+}
+
+// 所有公网 DNS 写接口统一要求已配置站点根域（esa.rootDomain）：
+// 根域为空时不允许回退到客户端传入的任意根域，避免越权写入其他主域解析（A3）
+function requireConfiguredRoot(config) {
+  const root = String(config.esa?.rootDomain || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\.+|\.+$/g, '');
+  if (!root) {
+    const error = new Error('未配置站点根域（esa.rootDomain），拒绝写入 DNS 记录');
+    error.status = 400;
+    throw error;
+  }
+  return root;
 }
 
 // 取一个 task 的明细 records（含 SyncRecordData.content）
@@ -95,21 +111,21 @@ function register(app) {
 
   app.post(
     '/api/lucky/ddns/nas-task',
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res) => withDeployLock(async () => {
       const config = readConfig();
-      const configuredRoot = String(config.esa?.rootDomain || '').trim().toLowerCase();
+      const configuredRoot = requireConfiguredRoot(config);
       const rootDomain = String(req.body?.rootDomain || configuredRoot || '').trim().toLowerCase();
       if (!rootDomain) {
         throw new Error('缺少站点根域');
       }
-      if (configuredRoot && rootDomain !== configuredRoot) {
+      if (rootDomain !== configuredRoot) {
         const error = new Error(`rootDomain 仅允许配置的根域: ${configuredRoot}`);
         error.status = 400;
         throw error;
       }
       const result = await createNasDdnsTask(config, rootDomain);
       res.json({ ok: true, created: result.created, manual: !!result.manual, message: result.message });
-    }),
+    })),
   );
 
   // DDNS 维护：删除单条记录（按 subDomain 匹配整条 Lucky DDNS 任务里的任意 alidns 记录）
@@ -118,8 +134,9 @@ function register(app) {
   // ?dryRun=1 返回待删记录清单但不动 Lucky
   app.post(
     '/api/lucky/ddns/record-delete',
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res) => withDeployLock(async () => {
       const config = readConfig();
+      requireConfiguredRoot(config);
       const recordKey = String(req.body?.recordKey || '').trim();
       if (!recordKey) throw new Error('缺少 recordKey（必须精确指定一条记录，禁止按 subDomain 批量删除）');
       const taskKey = String(req.body?.taskKey || '').trim();
@@ -187,7 +204,7 @@ function register(app) {
         actor,
       });
       res.json({ ok: true, removed: removedCount, records: matchedView, taskKey: target.TaskKey });
-    }),
+    })),
   );
 
   // 清除公网解析残留：直连 alidns 删除指定主域下的解析记录（如已删除应用遗留的 aiusage.nas / aiusage.cdn）
@@ -199,6 +216,7 @@ function register(app) {
     '/api/lucky/ddns/cleanup-residue',
     asyncHandler(async (req, res) => {
       const config = readConfig();
+      const configuredRoot = requireConfiguredRoot(config);
       const dryRun = String(req.query.dryRun || '') === '1' || req.body?.dryRun === true;
       if (!dryRun) {
         const confirm = req.body?.confirm || req.query.confirm;
@@ -208,8 +226,13 @@ function register(app) {
           throw err;
         }
       }
-      const domainName = String(req.body?.domainName || config.esa?.rootDomain || '').trim().toLowerCase();
+      const domainName = String(req.body?.domainName || configuredRoot || '').trim().toLowerCase();
       if (!domainName) throw new Error('缺少 domainName（站点根域）');
+      if (domainName !== configuredRoot) {
+        const err = new Error(`domainName 仅允许配置的根域: ${configuredRoot}`);
+        err.status = 400;
+        throw err;
+      }
       const explicit = Array.isArray(req.body?.records) ? req.body.records : null;
       const rrPrefix = String(req.body?.rrPrefix || '').trim().toLowerCase();
 
@@ -341,15 +364,18 @@ function register(app) {
   // 故写入 type='TXT' + TXTContent 即可让 Lucky 引擎代为写公网 TXT 解析。
   app.post(
     '/api/lucky/ddns/txt',
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res) => withDeployLock(async () => {
       const config = readConfig();
-      const configuredRoot = String(config.esa?.rootDomain || '').trim().toLowerCase();
+      const configuredRoot = requireConfiguredRoot(config);
       const subDomain = String(req.body?.subDomain || '').trim().toLowerCase();
       const content = String(req.body?.content || '');
       const siteRoot = String(req.body?.siteRoot || configuredRoot || '').trim().toLowerCase();
       const remark = String(req.body?.remark || `面板写入 ${new Date().toISOString().slice(0, 10)}`);
-      if (!/^[a-z0-9_.*-]*$/.test(subDomain)) {
-        throw new Error(`subDomain 含非法字符: ${subDomain}`);
+      try {
+        validateDdnsSubDomain(subDomain);
+      } catch (error) {
+        if (error && !Number.isInteger(error.status)) error.status = 400;
+        throw error;
       }
       if (!content) {
         throw new Error('缺少 TXT 内容');
@@ -357,7 +383,7 @@ function register(app) {
       if (!siteRoot) {
         throw new Error('缺少站点根域（siteRoot）');
       }
-      if (configuredRoot && siteRoot !== configuredRoot) {
+      if (siteRoot !== configuredRoot) {
         const error = new Error(`siteRoot 仅允许配置的根域: ${configuredRoot}`);
         error.status = 400;
         throw error;
@@ -377,7 +403,7 @@ function register(app) {
         throw error;
       }
       res.json({ ok: true, ...result });
-    }),
+    })),
   );
 }
 

@@ -15,6 +15,13 @@ const NUMBER_FIELDS = {
   certIntervalSec: { min: 300, max: 604800, label: '证书巡检间隔' },
   autoHealCooldownSec: { min: 0, max: 86400, label: '自愈冷却秒数' },
   maxHealPerRun: { min: 0, max: 50, label: '每轮最多自愈条数' },
+  // 0 表示关闭自动备份；其余允许 300~2592000
+  backupIntervalSec: {
+    min: 300,
+    max: 2592000,
+    label: '自动备份间隔',
+    allowZero: true,
+  },
 };
 
 function badRequest(message) {
@@ -38,7 +45,16 @@ function validatePatch(body) {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       throw badRequest(`${spec.label}（${key}）必须是数字`);
     }
-    if (value < spec.min || value > spec.max) {
+    if (spec.allowZero && value === 0) {
+      updates[key] = 0;
+      continue;
+    }
+    if (spec.allowZero && (value < spec.min || value > spec.max)) {
+      throw badRequest(
+        `${spec.label}（${key}）超出允许范围 ${spec.min}~${spec.max}（0 表示关闭）`,
+      );
+    }
+    if (!spec.allowZero && (value < spec.min || value > spec.max)) {
       throw badRequest(`${spec.label}（${key}）超出允许范围 ${spec.min}~${spec.max}`);
     }
     updates[key] = value;

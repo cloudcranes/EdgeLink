@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { getDiffAppIds, normalizeDiff, showDiffModal } from './diff-ui.js';
 import { appendLog, confirmDialog, escapeHtml, showBanner } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
@@ -56,82 +57,125 @@ function dispatchConfigRestored(config) {
   }
 }
 
-export async function restoreSnapshot(file) {
-  // 恢复弹窗：默认只恢复本地配置；勾选「恢复后重新同步到 Lucky/ESA」才在恢复后执行全量 plan/apply
-  const answer = await confirmDialog({
-    title: '恢复快照',
-    message: `恢复快照 ${file}？当前配置将被覆盖（恢复前会自动备份当前配置为快照）。注意：回滚只恢复本地配置，快照不含远端状态，Lucky/ESA 远端状态不会自动回退；已删除的 ESA/DDNS 记录不会找回。`,
-    okLabel: '恢复',
-    danger: true,
-    checkbox: {
-      label: '恢复后重新同步到 Lucky/ESA（会按恢复后的配置全量部署，可能需要较长时间）',
-      checked: false,
-    },
-  });
-  if (!answer || !answer.confirmed) {
-    return;
+const RESTORE_NOTICE =
+  '恢复快照将覆盖当前配置（恢复前会自动备份当前配置为快照）。注意：回滚只恢复本地配置，快照不含远端状态，Lucky/ESA 远端状态不会自动回退；已删除的 ESA/DDNS 记录不会找回。';
+
+export async function restoreSnapshot(file, triggerBtn = null) {
+  // 回滚前先加载差异预览：默认只恢复本地配置；勾选「恢复后重新同步到 Lucky/ESA」才在恢复后执行全量 plan/apply。
+  // 应用选择：默认全选；部分勾选时传 appIds 做选择性恢复，全选或 diff 无应用差异时按整包恢复（不传 appIds）。
+  const originalHtml = triggerBtn ? triggerBtn.innerHTML : '';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.innerHTML = '<i data-lucide="loader-circle"></i><span>加载差异…</span>';
+    window.lucide?.createIcons();
   }
-  const redeploy = answer.checked === true;
   try {
-    const data = await api.restoreSnapshot(file, redeploy ? { redeploy: true } : {});
-    // 重新同步逐应用结果：部分失败时仍已恢复本地配置，必须显式提示失败项而非当成功刷新
-    const deployedItems = Array.isArray(data?.deployed?.items) ? data.deployed.items : [];
-    const failedItems = deployedItems.filter((item) => item && item.status !== 'ok');
-    if (failedItems.length > 0) {
-      appendLog(
-        '回滚快照',
-        'warn',
-        `快照已恢复，但重新同步部分失败：成功 ${deployedItems.length - failedItems.length}，异常 ${failedItems.length}`,
-      );
-      for (const item of failedItems) {
-        appendLog(
-          '回滚快照',
-          item.status === 'failed' ? 'error' : 'warn',
-          `${item.appId || item.id || '未知应用'}：${item.error || '部分步骤失败'}`,
-        );
-      }
-      if (data.config) dispatchConfigRestored(data.config);
-      const failedText = failedItems
-        .map((item) => `${item.appId || item.id || '未知应用'}${item.error ? `（${item.error}）` : ''}`)
-        .join('、');
-      showBanner(
-        `快照已恢复，但重新同步部分失败：${failedText}（已加载恢复后的配置，请检查后手动刷新页面）`,
-        'err',
-        { persistent: true },
-      );
+    let diffData;
+    try {
+      diffData = await api.snapshotDiff(file);
+    } catch (error) {
+      appendLog('回滚快照', 'error', `快照差异加载失败：${error.message}`);
+      showBanner(`快照差异加载失败：${error.message}`, 'err', { persistent: true });
       return;
     }
-    if (data.redeploy && data.deployed) {
-      const items = data.deployed.items || [];
-      appendLog('回滚快照', 'ok', `已恢复并重新同步 ${items.length} 个应用`);
-    }
-    appendLog('回滚快照', 'ok', data.message);
-    showBanner(data.message || '快照已恢复，正在重新加载…', 'ok', { persistent: true });
-    window.setTimeout(() => location.reload(), 1500);
-  } catch (error) {
-    // 服务端 500 响应会带 config/backup/requiresSync/logs 等结构化字段（request 已保留 error.status / error.data）
-    const payload = error && error.data && typeof error.data === 'object' ? error.data : null;
-    const locallyRestored = !!(payload && (payload.config || payload.requiresSync || payload.restored || payload.backup));
-    if (locallyRestored) {
-      const message = error.message || '重新同步失败';
-      appendLog('回滚快照', 'error', message);
-      for (const entry of Array.isArray(payload.logs) ? payload.logs : []) {
-        appendLog(
-          '回滚快照',
-          entry && entry.status === 'error' ? 'error' : 'warn',
-          `${entry?.step || '重新同步'}：${entry?.detail || ''}`,
-        );
-      }
-      if (payload.config) dispatchConfigRestored(payload.config);
-      showBanner(
-        `本地已恢复，但重新同步失败：${message}（已加载恢复后的配置，请检查后手动刷新页面）`,
-        'err',
-        { persistent: true },
-      );
+    const diff = normalizeDiff(diffData);
+    const allAppIds = getDiffAppIds(diff);
+    const answer = await showDiffModal(diff, {
+      title: '快照差异预览',
+      message: RESTORE_NOTICE,
+      okLabel: '恢复',
+      cancelLabel: '取消',
+      danger: true,
+      selectable: true,
+      checkbox: {
+        label: '恢复后重新同步到 Lucky/ESA（会按恢复后的配置全量部署，可能需要较长时间）',
+        checked: false,
+      },
+    });
+    if (!answer || !answer.confirmed) {
       return;
     }
-    appendLog('回滚快照', 'error', error.message);
-    showBanner(error.message, 'err', { persistent: true });
+    const redeploy = answer.redeploy === true;
+    const selectedRaw = Array.isArray(answer.appIds) ? answer.appIds.map(String) : [];
+    const selectedIds = allAppIds.filter((id) => selectedRaw.includes(id));
+    // 差异含应用但一个都未勾选：不能当作整包恢复，也不能发送空 appIds（后端必 400）
+    if (allAppIds.length > 0 && selectedIds.length === 0) {
+      appendLog('回滚快照', 'warn', '请至少选择一个应用');
+      showBanner('请至少选择一个应用，或取消本次恢复', 'err');
+      return;
+    }
+    const allSelected = allAppIds.length === 0 || selectedIds.length === allAppIds.length;
+    const restoreOpts = redeploy ? { redeploy: true } : {};
+    if (!allSelected) restoreOpts.appIds = selectedIds;
+    try {
+      const data = await api.restoreSnapshot(file, restoreOpts);
+      refreshSnapshots().catch(() => {});
+      // 重新同步逐应用结果：部分失败时仍已恢复本地配置，必须显式提示失败项而非当成功刷新
+      const deployedItems = Array.isArray(data?.deployed?.items) ? data.deployed.items : [];
+      const failedItems = deployedItems.filter((item) => item && item.status !== 'ok');
+      if (failedItems.length > 0) {
+        appendLog(
+          '回滚快照',
+          'warn',
+          `快照已恢复，但重新同步部分失败：成功 ${deployedItems.length - failedItems.length}，异常 ${failedItems.length}`,
+        );
+        for (const item of failedItems) {
+          appendLog(
+            '回滚快照',
+            item.status === 'failed' ? 'error' : 'warn',
+            `${item.appId || item.id || '未知应用'}：${item.error || '部分步骤失败'}`,
+          );
+        }
+        if (data.config) dispatchConfigRestored(data.config);
+        const failedText = failedItems
+          .map((item) => `${item.appId || item.id || '未知应用'}${item.error ? `（${item.error}）` : ''}`)
+          .join('、');
+        showBanner(
+          `快照已恢复，但重新同步部分失败：${failedText}（已加载恢复后的配置，请检查后手动刷新页面）`,
+          'err',
+          { persistent: true },
+        );
+        return;
+      }
+      if (data.redeploy && data.deployed) {
+        const items = data.deployed.items || [];
+        appendLog('回滚快照', 'ok', `已恢复并重新同步 ${items.length} 个应用`);
+      }
+      appendLog('回滚快照', 'ok', data.message);
+      showBanner(data.message || '快照已恢复，正在重新加载…', 'ok', { persistent: true });
+      window.setTimeout(() => location.reload(), 1500);
+    } catch (error) {
+      refreshSnapshots().catch(() => {});
+      // 服务端 500 响应会带 config/backup/requiresSync/logs 等结构化字段（request 已保留 error.status / error.data）
+      const payload = error && error.data && typeof error.data === 'object' ? error.data : null;
+      const locallyRestored = !!(payload && (payload.config || payload.requiresSync || payload.restored || payload.backup));
+      if (locallyRestored) {
+        const message = error.message || '重新同步失败';
+        appendLog('回滚快照', 'error', message);
+        for (const entry of Array.isArray(payload.logs) ? payload.logs : []) {
+          appendLog(
+            '回滚快照',
+            entry && entry.status === 'error' ? 'error' : 'warn',
+            `${entry?.step || '重新同步'}：${entry?.detail || ''}`,
+          );
+        }
+        if (payload.config) dispatchConfigRestored(payload.config);
+        showBanner(
+          `本地已恢复，但重新同步失败：${message}（已加载恢复后的配置，请检查后手动刷新页面）`,
+          'err',
+          { persistent: true },
+        );
+        return;
+      }
+      appendLog('回滚快照', 'error', error.message);
+      showBanner(error.message, 'err', { persistent: true });
+    }
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.innerHTML = originalHtml;
+      window.lucide?.createIcons();
+    }
   }
 }
 
@@ -230,10 +274,11 @@ export async function runPortPrecheck() {
 }
 
 export function bindMaintenance(root) {
+  if (!root) return;
   root.addEventListener('click', (event) => {
     const restoreBtn = event.target.closest('button[data-restore]');
     if (restoreBtn) {
-      restoreSnapshot(restoreBtn.dataset.restore);
+      restoreSnapshot(restoreBtn.dataset.restore, restoreBtn);
     }
   });
 }

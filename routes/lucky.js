@@ -1,9 +1,22 @@
 // Lucky 业务路由：规则 / 分组 / 子规则开关 / SSL / 连接测试
-const { readConfig, mergeConfig } = require('../lib/config');
+const { readConfig, mergeCandidateConfig } = require('../lib/config');
+const { PROXY_KEY_PREFIX } = require('../lib/constants');
+const {
+  authHasScope,
+  isTokenAppRestricted,
+  assertTokenAppAccess,
+} = require('../middleware/scopes');
 const { luckyLogin, luckyRequest, getLuckyRules, isManagedProxyKey } = require('../lib/lucky');
+const { withDeployLock } = require('../lib/deploy');
 const { parseSyncRecord } = require('../lib/ddns');
 const { asyncHandler } = require('../utils/http');
 const { appendOperation, actorOf } = require('../lib/oplog');
+
+function forbiddenError(message) {
+  const error = new Error(message);
+  error.status = 403;
+  return error;
+}
 
 function register(app) {
   app.get(
@@ -56,19 +69,41 @@ function register(app) {
   app.post(
     '/api/lucky/proxy/toggle',
     asyncHandler(async (req, res) => {
-      const config = readConfig();
       const proxyKey = String(req.body.proxyKey || '');
       const field = String(req.body.field || '');
       const value = !!req.body.value;
       if (!proxyKey || !['luckyEnabled', 'webAuth'].includes(field)) {
         throw new Error('参数无效');
       }
-      const { baseUrl, token, rules } = await getLuckyRules(config);
-      const rule = (rules || []).find((r) =>
-        (r.ProxyList || []).some((p) => p.Key === proxyKey),
-      );
-      if (!rule) throw new Error('未找到该子规则');
-      const proxy = rule.ProxyList.find((p) => p.Key === proxyKey);
+      if (isTokenAppRestricted(req)) {
+        // 受限令牌：按 body.appId 或托管子规则 Key 前缀解析目标应用，无法解析/未授权均 403
+        const config = readConfig();
+        const explicitAppId =
+          req.body?.appId !== undefined && req.body?.appId !== null
+            ? String(req.body.appId).trim()
+            : '';
+        if (explicitAppId) {
+          const explicitApp = (config.apps || []).find((app) => app.id === explicitAppId);
+          if (!explicitApp) {
+            throw forbiddenError('权限不足：该 API Token 未授权访问该应用（找不到目标应用）');
+          }
+          assertTokenAppAccess(req, explicitApp.id);
+        }
+        let resolvedAppId = '';
+        if (isManagedProxyKey(proxyKey)) {
+          resolvedAppId = proxyKey.slice(PROXY_KEY_PREFIX.length);
+        } else if (explicitAppId) {
+          resolvedAppId = explicitAppId;
+        }
+        if (!resolvedAppId) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该反代规则（无法确定应用）');
+        }
+        const resolvedApp = (config.apps || []).find((app) => app.id === resolvedAppId);
+        if (!resolvedApp) {
+          throw forbiddenError('权限不足：该 API Token 未授权访问该反代规则（找不到对应应用）');
+        }
+        assertTokenAppAccess(req, resolvedApp.id);
+      }
       const startedAt = Date.now();
       const actor = actorOf(req);
       const opTarget = { proxyKey };
@@ -87,54 +122,64 @@ function register(app) {
           actor,
         });
       };
-      if (field === 'luckyEnabled') {
-        proxy.Enable = value;
-      } else {
-        // 网页认证（WebAuth）：浏览器走 Lucky 内置登录页，非浏览器回退 BasicAuth。
-        // 用户要求"认证用网页认证不用 basic"：开启时写 WebAuth=true + BasicAuthUserList，
-        // 关闭时清掉 WebAuth + 认证信息，EnableBasicAuth 始终为 false。
-        const ba = config.lucky && config.lucky.basicAuth;
-        const users = (ba && ba.users) || [];
-        const first = users[0] || {};
-        proxy.WebAuth = value;
-        if (!proxy.OtherParams) proxy.OtherParams = {};
-        proxy.OtherParams.WebAuth = value;
-        proxy.EnableBasicAuth = false;
-        proxy.BasicAuthUser = value ? (first.username || '') : '';
-        proxy.BasicAuthPasswd = value ? (first.password || '') : '';
-        proxy.BasicAuthUserList = value
-          ? users.map((u) => (u.username || '') + ':' + (u.password || '')).filter((l) => l !== ':').join('\n')
-          : '';
-        // 定制模式高级开关：Lucky UI 从顶层读取，确保新创建/更新子规则带上
-        if (proxy.EasyLucky === undefined) proxy.EasyLucky = true;
-        if (proxy.AutoProxyLocation === undefined) proxy.AutoProxyLocation = true;
-        if (proxy.EnableAccessLog === undefined) proxy.EnableAccessLog = true;
-      }
-      try {
+      // 与部署/删除/巡检共用远端读改写锁，持锁后重新拉取规则再改单个子规则
+      await withDeployLock(async () => {
+        const config = readConfig();
+        const { baseUrl, token, rules } = await getLuckyRules(config);
+        const rule = (rules || []).find((r) =>
+          (r.ProxyList || []).some((p) => p.Key === proxyKey),
+        );
+        if (!rule) throw new Error('未找到该子规则');
+        const proxy = rule.ProxyList.find((p) => p.Key === proxyKey);
+        if (field === 'luckyEnabled') {
+          proxy.Enable = value;
+        } else {
+          // 网页认证（WebAuth）：浏览器走 Lucky 内置登录页，非浏览器回退 BasicAuth。
+          // 用户要求"认证用网页认证不用 basic"：开启时写 WebAuth=true + BasicAuthUserList，
+          // 关闭时清掉 WebAuth + 认证信息，EnableBasicAuth 始终为 false。
+          const ba = config.lucky && config.lucky.basicAuth;
+          const users = (ba && ba.users) || [];
+          const first = users[0] || {};
+          proxy.WebAuth = value;
+          if (!proxy.OtherParams) proxy.OtherParams = {};
+          proxy.OtherParams.WebAuth = value;
+          proxy.EnableBasicAuth = false;
+          proxy.BasicAuthUser = value ? (first.username || '') : '';
+          proxy.BasicAuthPasswd = value ? (first.password || '') : '';
+          proxy.BasicAuthUserList = value
+            ? users.map((u) => (u.username || '') + ':' + (u.password || '')).filter((l) => l !== ':').join('\n')
+            : '';
+          // 定制模式高级开关：Lucky UI 从顶层读取，确保新创建/更新子规则带上
+          if (proxy.EasyLucky === undefined) proxy.EasyLucky = true;
+          if (proxy.AutoProxyLocation === undefined) proxy.AutoProxyLocation = true;
+          if (proxy.EnableAccessLog === undefined) proxy.EnableAccessLog = true;
+        }
         try {
-          // Lucky 的 PUT /api/webservice/rule/{ruleKey} 期望整个主规则对象（含 RuleKey/DefaultProxy/ProxyList），
-          // 不能只 PUT 单个子规则 proxy，否则 Lucky 返回 500。
-          await luckyRequest(baseUrl, token, 'PUT', '/api/webservice/rule/' + rule.RuleKey, rule);
-        } catch (error) {
-          // 部分 Lucky 版本对未知字段严格返回 500，但实际已落盘——回读校验
-          const refreshed = await luckyRequest(baseUrl, token, 'GET', '/api/webservice/rules');
-          const recheck = (refreshed.ruleList || refreshed.list || []).flatMap((r) => r.ProxyList || []).find((p) => p.Key === proxyKey);
-          const gotValue = field === 'luckyEnabled' ? recheck?.Enable : recheck?.WebAuth === true;
-          const wantValue = field === 'luckyEnabled' ? value : value;
-          if (gotValue === wantValue) {
-            // 已落盘，500 是 Lucky 对 PUT 中未知字段的抱怨；放行
-            recordToggle('ok', `${toggleSummary}（Lucky 忽略部分字段警告，已生效）`);
-            res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') + '（Lucky 忽略部分字段警告，已生效）' });
-            return;
+          try {
+            // Lucky 的 PUT /api/webservice/rule/{ruleKey} 期望整个主规则对象（含 RuleKey/DefaultProxy/ProxyList），
+            // 不能只 PUT 单个子规则 proxy，否则 Lucky 返回 500。
+            await luckyRequest(baseUrl, token, 'PUT', '/api/webservice/rule/' + rule.RuleKey, rule);
+          } catch (error) {
+            // 部分 Lucky 版本对未知字段严格返回 500，但实际已落盘——回读校验
+            const refreshed = await luckyRequest(baseUrl, token, 'GET', '/api/webservice/rules');
+            const recheck = (refreshed.ruleList || refreshed.list || []).flatMap((r) => r.ProxyList || []).find((p) => p.Key === proxyKey);
+            const gotValue = field === 'luckyEnabled' ? recheck?.Enable : recheck?.WebAuth === true;
+            const wantValue = field === 'luckyEnabled' ? value : value;
+            if (gotValue === wantValue) {
+              // 已落盘，500 是 Lucky 对 PUT 中未知字段的抱怨；放行
+              recordToggle('ok', `${toggleSummary}（Lucky 忽略部分字段警告，已生效）`);
+              res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') + '（Lucky 忽略部分字段警告，已生效）' });
+              return;
+            }
+            throw error;
           }
+          recordToggle('ok', toggleSummary);
+          res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') });
+        } catch (error) {
+          recordToggle('failed', error && error.message ? error.message : String(error));
           throw error;
         }
-        recordToggle('ok', toggleSummary);
-        res.json({ ok: true, message: (field === 'luckyEnabled' ? '反代' : '网页认证') + (value ? '已开启' : '已关闭') });
-      } catch (error) {
-        recordToggle('failed', error && error.message ? error.message : String(error));
-        throw error;
-      }
+      });
     }),
   );
 
@@ -221,8 +266,11 @@ function register(app) {
     '/api/lucky/test',
     asyncHandler(async (req, res) => {
       const current = readConfig();
-      // 前端 api.testLucky(config) 发送 { config }，需优先解包候选配置
-      const candidate = mergeConfig(current, req.body?.config || req.body || {});
+      // 前端 api.testLucky(config) 发送 { config }，需优先解包候选配置；
+      // 非 admin 的候选配置不得覆盖已保存的 baseUrl/openToken/账号口令等敏感字段（A1）
+      const candidate = mergeCandidateConfig(current, req.body?.config || req.body || {}, {
+        allowPrivileged: authHasScope(req, 'admin'),
+      });
       await luckyLogin(candidate);
       res.json({ ok: true });
     }),

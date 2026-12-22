@@ -122,15 +122,10 @@ test('sw.js：PRECACHE 路径均可映射到实际文件，且覆盖全部 publi
   const precache = [...precacheMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
   assert.ok(precache.length > 0, 'PRECACHE 不应为空');
 
-  // 按 server.js 静态映射解析：public 优先，/vendor 回退 node_modules/lucide/dist/umd
+  // 按 server.js 静态映射解析：全部由 public 静态目录提供（含 /vendor/* 静态资源）
   const resolvePath = (urlPath) => {
     if (urlPath === '/' || urlPath === '/index.html') {
       return path.join(PUBLIC, 'index.html');
-    }
-    if (urlPath.startsWith('/vendor/')) {
-      const inPublic = path.join(PUBLIC, urlPath);
-      if (fs.existsSync(inPublic)) return inPublic;
-      return path.join(ROOT, 'node_modules', 'lucide', 'dist', 'umd', path.basename(urlPath));
     }
     return path.join(PUBLIC, urlPath);
   };
@@ -156,10 +151,10 @@ test('sw.js：PRECACHE 路径均可映射到实际文件，且覆盖全部 publi
     assert.ok(fs.existsSync(file), `PRECACHE 路径 ${p} 应对应实际文件：${file}`);
   }
 
-  // /vendor/lucide.min.js 落在 node_modules/lucide/dist/umd；qrcode 落在 public/vendor
+  // /vendor/lucide.min.js 与 qrcode.min.js 均落在 public/vendor，不再依赖 node_modules 挂载
   assert.ok(
-    fs.existsSync(path.join(ROOT, 'node_modules', 'lucide', 'dist', 'umd', 'lucide.min.js')),
-    '应存在 node_modules/lucide/dist/umd/lucide.min.js',
+    fs.existsSync(path.join(PUBLIC, 'vendor', 'lucide.min.js')),
+    '应存在 public/vendor/lucide.min.js',
   );
   assert.ok(fs.existsSync(path.join(PUBLIC, 'vendor', 'qrcode.min.js')), '应存在 public/vendor/qrcode.min.js');
 
@@ -172,7 +167,7 @@ test('sw.js：PRECACHE 路径均可映射到实际文件，且覆盖全部 publi
   }
 });
 
-test('sw.js：安装/激活生命周期与导航 network-first、静态 stale-while-revalidate', () => {
+test('sw.js：安装/激活生命周期与导航/JS/CSS network-first、其余静态 stale-while-revalidate', () => {
   const sw = readPublic('sw.js');
 
   assert.match(sw, /addEventListener\(\s*['"]install['"]/, '应监听 install');
@@ -209,11 +204,16 @@ test('sw.js：安装/激活生命周期与导航 network-first、静态 stale-wh
   assert.match(sw, /text\/html/, '仅缓存 HTML 导航响应为 /index.html');
   assert.match(sw, /response\.type/, '静态缓存应校验 response.type');
 
-  // stale-while-revalidate：命中立即返回并后台更新；未命中 fetch 后写入缓存
+  // stale-while-revalidate：命中立即返回并后台更新；未命中 fetch 后写入缓存（保留给非 JS/CSS 静态资源）
   assert.match(sw, /caches\.match\(\s*event\.request\s*\)/, '静态缓存应 caches.match(event.request)');
   assert.match(sw, /\.put\(|cache\.put\(/, '应写入缓存');
   assert.match(sw, /event\.waitUntil\(/, '后台刷新应使用 event.waitUntil');
   assert.match(sw, /stale-while-revalidate/i, '应标注 stale-while-revalidate 策略');
+  // D11：同源 JS/CSS 改为 network-first（网络失败回退缓存），版本 bump 以更新旧缓存
+  assert.match(sw, /networkFirstAsset\s*\(/, '同源 JS/CSS 应有 network-first 实现');
+  assert.match(sw, /request\.destination\s*===\s*['"]script['"]/, '应按 script 目的识别 JS 资源');
+  assert.match(sw, /const cached = await caches\.match\(request\)/, 'JS/CSS 网络失败时应回退缓存');
+  assert.match(sw, /const VERSION = 'edgelink-v2'/, 'CACHE_NAME 版本应 bump 到 edgelink-v2');
 });
 
 test('index.html：head 含 manifest、theme-color、图标与 iOS 主屏 meta', () => {

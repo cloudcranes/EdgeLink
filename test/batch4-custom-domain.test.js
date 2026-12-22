@@ -237,6 +237,17 @@ function mkApp(id, prefix, overrides = {}) {
   };
 }
 
+function esaCert(sans, days = 60) {
+  return {
+    id: `cert-${sans.join(',')}`,
+    name: 'test-cert',
+    commonName: sans[0] || '',
+    sans,
+    notAfter: new Date(Date.now() + days * 86400000).toISOString(),
+    status: 'issued',
+  };
+}
+
 function writeCfg(cfg) {
   fs.writeFileSync(CFG, JSON.stringify(cfg, null, 2), 'utf8');
 }
@@ -535,6 +546,7 @@ test('planDeploy：根域内 customDomain 用其作 ESA 域名，CNAME sub 相�
   cfg.apps = [mkApp('app-cd', 'site', { name: 'Git App', customDomain: 'git.alanmaster.top' })];
   writeCfg(cfg);
   state.rules = [gatewayRule([])];
+  state.esaCerts = [esaCert(['git.alanmaster.top'])];
   state.esaRecords = [
     esaRecord('git.alanmaster.top', 'git.alanmaster.top.a1.inittt.com', 'site.nas.alanmaster.top'),
   ];
@@ -572,6 +584,7 @@ test('planDeploy：域外 customDomain 不产生 CNAME 期望、给手动 warnin
   cfg.apps = [mkApp('app-out', 'site', { name: 'Outside', customDomain: 'git.other.com' })];
   writeCfg(cfg);
   state.rules = [gatewayRule([])];
+  state.esaCerts = [esaCert(['git.other.com'])];
   state.esaRecords = [
     esaRecord('git.other.com', 'git.other.com.a1.inittt.com', 'site.nas.alanmaster.top'),
   ];
@@ -641,6 +654,7 @@ test('PATCH 真实改 customDomain：清理旧 ESA 域名与旧 DDNS 记录且�
   cfg.apps = [mkApp('app-cd', 'site', { name: 'Git App', customDomain: 'old.alanmaster.top', status: 'live' })];
   writeCfg(cfg);
   state.rules = [gatewayRule([])];
+  state.esaCerts = [esaCert(['new.alanmaster.top'])];
   state.esaRecords = [
     esaRecord('old.alanmaster.top', 'old.alanmaster.top.a1.inittt.com', 'site.nas.alanmaster.top'),
   ];
@@ -674,13 +688,14 @@ test('PATCH 真实改 customDomain：清理旧 ESA 域名与旧 DDNS 记录且�
 
   // 旧 ESA 域名按 recordId 删除
   assert.ok(state.esaDeletes.includes('esa-old.alanmaster.top'), `应删除旧 ESA 域名：${JSON.stringify(state.esaDeletes)}`);
-  // 旧 DDNS 记录清理：CNAME sub=old（相对子域）+ 旧 prefix AAAA site.nas；不删除新 host
+  // 旧 DDNS 记录清理：CNAME sub=old（相对子域）；prefix 未变，旧 prefix 派生 site.nas 与
+  // 新配置实际写入目标相同（部署幂等更新），不先删；不删除新 host
   const cleanupPut = state.ddnsPuts[0];
   assert.ok(cleanupPut, '应至少 PUT 一次 DDNS 清理旧记录');
   const removedTargets = r.data.logs.find((l) => /DDNS/.test(String(l.step)));
   assert.ok(removedTargets && removedTargets.status === 'ok', '日志应记录 DDNS 旧记录已删除');
   assert.match(String(removedTargets.detail), /old \(CNAME\)/);
-  assert.match(String(removedTargets.detail), /site\.nas \(AAAA\)/);
+  assert.doesNotMatch(String(removedTargets.detail), /site\.nas/);
   assert.doesNotMatch(String(removedTargets.detail), /new/);
 
   // 部署后新 host 生效：Lucky 托管子规则 Domains=[new...]，ESA 新建 new 记录

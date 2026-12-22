@@ -221,6 +221,17 @@ function mkApp(id, prefix, overrides = {}) {
   };
 }
 
+function mkEsaCert(sans, days = 60) {
+  return {
+    id: `cert-${sans.join(',')}`,
+    name: 'test-cert',
+    commonName: sans[0] || '',
+    sans,
+    notAfter: new Date(Date.now() + days * 86400000).toISOString(),
+    status: 'issued',
+  };
+}
+
 function writeCfg(cfg) {
   fs.writeFileSync(CFG, JSON.stringify(cfg, null, 2), 'utf8');
 }
@@ -398,6 +409,11 @@ test('planDeploy 只读：不写 config、不调写 API、不存快照、不排�
 
 test('planDeploy Lucky 差异：create/update/remove/conflicts 判定与部分 appIds 范围', async () => {
   const cfg = setupPlanFixture();
+  state.esaCerts = [mkEsaCert(['*.cdn.alanmaster.top'])];
+  state.tasks = [
+    { TaskKey: 'T_CNAME', DNS: { Name: 'alidns' }, Records: [] },
+    { TaskKey: 'T_AAAA', DNS: { Name: 'alidns' }, Records: [] },
+  ];
   const plan = await planDeploy(cfg, {});
 
   assert.equal(typeof plan.planHash, 'string');
@@ -443,6 +459,7 @@ test('planDeploy ESA/DDNS 差异：domainsCreate/domainsExist、ddns add/update/
   state.rules = [
     { RuleKey: 'gw-rule-1', RuleName: GATEWAY_RULE_NAME, ListenPort: 8443, ProxyList: [] },
   ];
+  state.esaCerts = [mkEsaCert(['*.cdn.alanmaster.top'])];
   state.esaRecords = [
     {
       recordId: 'r-1',

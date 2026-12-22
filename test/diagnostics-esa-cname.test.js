@@ -64,6 +64,6 @@ test('ESA + alidns CNAME 一致 → ok', () => {
 test('diagnostics fix 向 enableEsaDomain 传 nasDomainOf(app, config)', () => {
   const src = readFileSync(join(__dirname, '..', 'routes', 'diagnostics.js'), 'utf8');
   assert.match(src, /const target = nasDomainOf\(app, config\);/);
-  assert.match(src, /enableEsaDomain\(config, domain, target, ''\)/);
+  assert.match(src, /enableEsaDomain\(config, domain, target, ddnsRemarkForApp\(app\)\)/);
   assert.doesNotMatch(src, /enableEsaDomain\([^)]*normalizeDomain\(app\.target\)/);
 });

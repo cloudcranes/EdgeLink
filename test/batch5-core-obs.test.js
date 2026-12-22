@@ -337,7 +337,7 @@ test('[24] notify：全部渠道发送失败不写冷却状态，修复后可立
   const retry = await notify.emit('app_down', { title: '应用不可用', target: 'app-1' });
   assert.equal(retry.skipped, undefined, '全失败后重试不应被冷却拦截');
   assert.equal(retry.results[0].ok, true);
-  assert.equal(state.notifyCalls.length, 2);
+  assert.equal(state.notifyCalls.length, 4, '首次失败含 2 次重试共 3 次，修复后重试成功 1 次');
   const saved = JSON.parse(fs.readFileSync(notify.STATE_FILE, 'utf8'));
   assert.equal(typeof saved['app_down:app-1'], 'number');
 
@@ -455,6 +455,26 @@ test('[26][31] alerts：warn→ack→critical 升级重置 ackedAt；critical �
   const t3 = t2 + 1000;
   const t4 = t3 + 1000;
   const target = 'esa-cdn:*.cdn.example.top';
+  // C7：lastNotifiedAt 仅在通知成功后写入，先配置可用渠道验证升级通知
+  const notifyCfg = defaultConfig();
+  notifyCfg.notifications = {
+    enabled: true,
+    cooldownSec: 300,
+    allowPrivateTargets: false,
+    channels: [
+      {
+        id: 'ch-escalate',
+        type: 'webhook',
+        name: '升级通知',
+        url: 'http://203.0.113.10/escalate',
+        token: '',
+        chatId: '',
+        events: ['cert_expiring'],
+        enabled: true,
+      },
+    ],
+  };
+  writeCfg(notifyCfg);
 
   const created = alerts.syncAlert(
     { kind: 'cert_expiry', target, level: 'warn', message: '剩余 20 天', title: '证书临期：x' },
@@ -473,7 +493,6 @@ test('[26][31] alerts：warn→ack→critical 升级重置 ackedAt；critical �
   assert.equal(escalated.alert.ackedAt, null, '升级 critical 应清空确认状态');
   assert.equal(escalated.alert.message, '剩余 5 天');
   assert.equal(escalated.alert.title, '证书即将过期：x');
-  assert.equal(escalated.alert.lastNotifiedAt, new Date(t2).toISOString());
   if (escalated.__notifyPromise) await escalated.__notifyPromise;
   const persisted = alerts.readAlerts().find((a) => a.id === created.alert.id);
   assert.equal(persisted.ackedAt, null);

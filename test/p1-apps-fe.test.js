@@ -297,10 +297,13 @@ test('编辑应用：表单 reset 后 previewBody 仍携带分组（frontend-2�
   }
   assert.ok(savedConfig, '应调用 saveConfig 保存配置');
   assert.equal(savedConfig.apps[0].group, '新分组', '编辑后应用应保留新分组');
-  assert.equal(previewCalls.length, 1, '保存后应调用一次 patchApp 预览');
+  assert.equal(previewCalls.length, 2, 'D10：编辑应先调用一次 patchApp 预览、确认后再真实 PATCH');
   assert.equal(previewCalls[0].opts.preview, true);
   assert.equal(previewCalls[0].id, 'edit-1');
   assert.equal(previewCalls[0].body.group, '新分组', '编辑分支 previewBody.group 不应因表单 reset 变空');
+  assert.equal(previewCalls[1].opts?.preview, undefined, '第二次应为真实 PATCH（非预览）');
+  assert.equal(previewCalls[1].id, 'edit-1');
+  assert.equal(previewCalls[1].body.group, '新分组');
 });
 
 test('部署成功后才标记已保存，部署失败不标记（frontend-5）', async () => {

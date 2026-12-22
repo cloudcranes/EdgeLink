@@ -1,22 +1,25 @@
 import { api, getToken, setToken } from './api.js';
-import { addOrUpdateApp, applyBatchPatch, applyPreset, batchDeleteSelected, batchDeploySelected, batchExportSelected, batchRecheckSelected, closeAppDetailModal, closeDrawer, closeImportModal, closeQrModal, confirmImportApp, deleteApp, deployApps, editApp, exportAppFile, findPreset, handleDiagnoseAction, loadAppHistory, loadPresets, openAppDetailModal, openDrawer, openImportModal, refreshImportPreview, renderApps, runAppDiagnose, runAppHealth, saveTemplateFromForm, setAppSelected, setVisibleAppsSelection, showQrModal, syncBatchPatchValueOptions, toggleGroupCollapsed } from './apps.js';
-import { renderPerfLineChart } from './charts.js';
-import { applyAppStatuses, fillFormFromConfig, gatherConfig, loadConfig, renderSiteSelect, saveConfig, setConfig, state } from './state.js';
+import { normalizeDiff, showDiffModal } from './diff-ui.js';
+import { addOrUpdateApp, applyBatchPatch, applyPreset, batchDeleteSelected, batchDeploySelected, batchExportSelected, batchRecheckSelected, closeAppDetailModal, closeDrawer, closeImportModal, closeQrModal, confirmImportApp, deleteApp, deployApps, editApp, exportAppFile, findPreset, handleDiagnoseAction, initAppCardKeyboard, initTemplatesModal, loadAppHistory, loadPresets, openAppDetailModal, openDrawer, openImportModal, recheckApp, refreshImportPreview, renderApps, runAppDiagnose, runAppHealth, saveTemplateFromForm, setAppSelected, setVisibleAppsSelection, showQrModal, syncBatchPatchValueOptions, toggleGroupCollapsed } from './apps.js';
+import { exportPerfCsv, renderPerfLineChart } from './charts.js';
+import { initCertsUI, openCertsModal, refreshCertsStatus } from './certs-ui.js';
+import { initCommandPalette } from './command-palette.js';
+import { applyAppStatuses, fillFormFromConfig, formMatchesConfig, gatherConfig, loadConfig, renderSiteSelect, saveConfig, setConfig, state } from './state.js';
 import { refreshStatus } from './status.js';
 import { appendLog, clearLogs, confirmDialog, copyText, escapeHtml, openDomain, refreshIcons, setSaveState, showBanner, showToast } from './ui.js';
-import { importLuckyRule, enableEsaForRule, enableAllEsa, editEsaRecord, deleteEsaRecord, loadExistingRules, renderExistingRules } from './existing.js';
+import { importLuckyRule, enableAllEsa, editEsaRecord, deleteEsaRecord, loadExistingRules, renderExistingRules, requestEnableEsaForRule } from './existing.js';
 import { refreshQuickStart } from './quickstart.js';
 import { refreshSummary } from './summary.js';
 import { bindDdnsDeleteHandler, refreshDdns } from './ddns.js';
-import { closeExistingEsaModal, closeExistingLuckyModal, openExistingEsaModal, openExistingLuckyModal } from './existing.js';
+import { closeEsaEnableModal, closeExistingEsaModal, closeExistingLuckyModal, openExistingEsaModal, openExistingLuckyModal } from './existing.js';
 import { bindMaintenance, fixAudit, refreshSnapshots, runAudit, runPortPrecheck } from './maintenance.js';
-import { initBasicAuth, renderBasicAuth } from './settings.js';
-import { initNotifyUI } from './notify-ui.js';
+import { initAlertSettingsUI, initAuditUI, initBasicAuth, refreshAuditFailures, renderBasicAuth } from './settings.js';
+import { initNotifyUI, refreshNotifyHistory } from './notify-ui.js';
 import { initSchedulerUI } from './scheduler-ui.js';
 import { initTokensUI } from './tokens-ui.js';
-import { initBackupUI } from './backup-ui.js';
+import { initBackupUI, refreshAutoBackup } from './backup-ui.js';
 import { initAlertsUI, refreshAlerts } from './alerts.js';
-import { refreshHistory } from './history.js';
+import { exportHistoryFile, loadMoreHistory, refreshHistory, syncHistoryAppOptions } from './history.js';
 
 // 与 server.js 中 PROXY_KEY_PREFIX + managedProxyKey 对齐：lucky-esa-<appId>
 const PROXY_KEY_PREFIX = 'lucky-esa-';
@@ -43,6 +46,22 @@ function applyTheme(theme) {
   });
 }
 
+// 应用主题并持久化到本地与服务端（主题菜单与命令面板共用）
+async function persistTheme(theme) {
+  if (!VALID_THEMES.includes(theme)) return;
+  applyTheme(theme);
+  const menu = document.getElementById('theme-menu');
+  if (menu) menu.classList.remove('open');
+  const toggle = document.getElementById('theme-toggle');
+  if (toggle) toggle.setAttribute('aria-expanded', 'false');
+  localStorage.setItem(THEME_KEY, theme);
+  try {
+    await api.patchPanelTheme(theme);
+  } catch (error) {
+    appendLog('主题切换', 'error', `持久化失败：${error.message}`);
+  }
+}
+
 function initTheme() {
   // 优先 localStorage（瞬时加载），随后由 loadConfig 用服务端值覆盖
   const saved = localStorage.getItem(THEME_KEY);
@@ -61,15 +80,7 @@ function initTheme() {
       btn.addEventListener('click', async () => {
         const theme = btn.dataset.theme;
         if (!VALID_THEMES.includes(theme)) return;
-        applyTheme(theme);
-        menu.classList.remove('open');
-        toggle.setAttribute('aria-expanded', 'false');
-        localStorage.setItem(THEME_KEY, theme);
-        try {
-          await api.patchPanelTheme(theme);
-        } catch (error) {
-          appendLog('主题切换', 'error', `持久化失败：${error.message}`);
-        }
+        await persistTheme(theme);
       });
     });
     // 点击外部/ Esc 关闭
@@ -94,6 +105,80 @@ function markDirty() {
     dirty = true;
     setSaveState('未保存', false);
   }
+}
+
+function setConfigLoadErrorState(message) {
+  const banner = document.getElementById('config-load-error');
+  const text = document.getElementById('config-load-error-text');
+  if (text) {
+    text.textContent = `配置加载失败：${message || '无法读取服务端配置'}。为避免覆盖现有配置，保存、添加和部署已暂时禁用。`;
+  }
+  if (banner) banner.hidden = false;
+  for (const id of ['save-config', 'add-app-submit', 'deploy-all']) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = true;
+  }
+  const retry = document.getElementById('config-retry-load');
+  if (retry) retry.disabled = false;
+}
+
+function clearConfigLoadErrorState() {
+  const banner = document.getElementById('config-load-error');
+  if (banner) banner.hidden = true;
+  for (const id of ['save-config', 'add-app-submit', 'deploy-all']) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = false;
+  }
+}
+
+async function retryLoadConfig() {
+  const btn = document.getElementById('config-retry-load');
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i data-lucide="loader-circle"></i><span>加载中…</span>';
+    refreshIcons();
+  }
+  try {
+    await loadConfig();
+    if (!state.configLoaded) {
+      throw new Error('配置尚未加载');
+    }
+    clearConfigLoadErrorState();
+    const serverTheme = state.config?.panel?.theme;
+    if (serverTheme && VALID_THEMES.includes(serverTheme)) {
+      applyTheme(serverTheme);
+      localStorage.setItem(THEME_KEY, serverTheme);
+    }
+    renderBasicAuth(state.config);
+    renderApps();
+    refreshQuickStart();
+    refreshSummary();
+    refreshDdns();
+    loadExistingRules();
+    refreshStatus();
+    refreshAlerts();
+    refreshSnapshots();
+    refreshPerf();
+    appendLog('加载配置', 'ok', '配置已重新加载');
+  } catch (error) {
+    appendLog('加载配置', 'error', error.message);
+    setConfigLoadErrorState(error.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = '<i data-lucide="refresh-cw"></i><span>重试加载</span>';
+      refreshIcons();
+    }
+  }
+}
+
+let appSearchTimer = null;
+function handleAppSearchInput() {
+  if (appSearchTimer) window.clearTimeout(appSearchTimer);
+  appSearchTimer = window.setTimeout(() => {
+    appSearchTimer = null;
+    renderApps();
+  }, 200);
 }
 
 async function testLucky() {
@@ -216,23 +301,56 @@ async function exportConfig() {
   }
 }
 
-async function importConfigFromFile(file) {
+export async function importConfigFromFile(file) {
   if (!file) {
     return;
   }
-  if (!(await confirmDialog({ title: '导入配置', message: '导入配置将覆盖当前所有设置与凭据，确定继续？', okLabel: '导入', danger: true }))) {
-    return;
-  }
-  appendLog('导入配置', 'ok', `正在导入 ${file.name}…`);
+  let parsed;
   try {
-    const text = await file.text();
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object') {
+    const text = typeof file.text === 'function' ? await file.text() : '';
+    parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('配置文件格式无效');
     }
+  } catch (error) {
+    appendLog('导入配置', 'error', error.message);
+    showBanner(`导入失败：${error.message}`, 'err');
+    return;
+  }
+  const fileName = file.name || '配置文件';
+  appendLog('导入配置', 'ok', `正在预演导入 ${fileName}…`);
+  // 先只读预演（dryRun）拿到差异，用共享差异模态预览；用户确认前不发正式导入请求
+  let preview;
+  try {
+    preview = await api.importConfig(parsed, { dryRun: true });
+  } catch (error) {
+    appendLog('导入配置', 'error', error.message);
+    showBanner(`导入失败：${error.message}`, 'err');
+    return;
+  }
+  const diff = normalizeDiff(preview);
+  const answer = await showDiffModal(diff, {
+    title: '导入配置差异预览',
+    message: '导入配置将覆盖当前所有设置与凭据；正式导入前会自动备份当前配置为快照。',
+    okLabel: '确认导入',
+    cancelLabel: '取消',
+    danger: true,
+    selectable: false,
+  });
+  if (!answer || !answer.confirmed) {
+    appendLog('导入配置', 'ok', '已取消导入');
+    return;
+  }
+  appendLog('导入配置', 'ok', `正在导入 ${fileName}…`);
+  try {
     const data = await api.importConfig(parsed);
-    showBanner('配置已导入，页面刷新中…', 'ok');
-    appendLog('导入配置', 'ok', '配置已导入');
+    const backup = typeof data?.backup === 'string' ? data.backup.trim() : '';
+    let backupNote;
+    if (backup) backupNote = `（当前配置已自动备份为 ${backup}）`;
+    else if (data?.backupError) backupNote = `（自动备份失败：${data.backupError}）`;
+    else backupNote = '（未生成自动备份）';
+    showBanner(`配置已导入${backupNote}，页面刷新中…`, 'ok');
+    appendLog('导入配置', 'ok', backup ? `配置已导入（自动备份：${backup}）` : '配置已导入');
     // 通过 setConfig 触发 config-changed：刷新应用、预设/模板缓存、口令状态并清除未保存标记
     setConfig(data.config);
     fillFormFromConfig(data.config);
@@ -263,6 +381,57 @@ function navigate() {
   window.scrollTo({ top: 0 });
   if (target === 'logs') refreshHistory();
   if (target === 'overview') refreshAlerts();
+  if (target === 'settings') {
+    refreshNotifyHistory();
+    refreshAuditFailures();
+    refreshAutoBackup();
+  }
+}
+
+// G6：命令面板动作事件分发（面板只派发，复用既有函数；不复制业务逻辑）
+function handlePaletteCommand(event) {
+  const detail = event && event.detail && typeof event.detail === 'object' ? event.detail : {};
+  const command = detail.command === undefined || detail.command === null ? '' : String(detail.command);
+  if (!command) return;
+  if (command === 'navigate') {
+    const page = ['overview', 'apps', 'settings', 'logs'].includes(String(detail.page || ''))
+      ? String(detail.page)
+      : '';
+    if (!page) return;
+    const nextHash = `#/${page}`;
+    if (location.hash === nextHash) navigate();
+    else location.hash = nextHash;
+    return;
+  }
+  if (command === 'theme') {
+    persistTheme(String(detail.theme || ''));
+    return;
+  }
+  if (command === 'deploy-plan') {
+    deployApps(detail.appId ? String(detail.appId) : null);
+    return;
+  }
+  if (command === 'recheck-app') {
+    if (detail.appId) recheckApp(String(detail.appId));
+    return;
+  }
+  if (command === 'health-run') {
+    runAppHealth();
+    return;
+  }
+  if (command === 'refresh-alerts') {
+    refreshAlerts();
+    return;
+  }
+  if (command === 'open-certs') {
+    openCertsModal();
+    return;
+  }
+  if (command === 'refresh-certs') {
+    // refreshCertsStatus 会一并打开证书模态并执行 POST 刷新 + GET 重渲染
+    refreshCertsStatus();
+    return;
+  }
 }
 
 function closeAllRowMenus() {
@@ -273,6 +442,20 @@ function closeAllRowMenus() {
 
 function bindEvents() {
   window.addEventListener('hashchange', navigate);
+  // 告警中心事件解耦：告警模块只派发事件，不直接依赖 apps.js
+  window.addEventListener('edgelink:open-app', (event) => {
+    const appId = event && event.detail && event.detail.appId;
+    if (!appId) return;
+    openAppDetailModal(String(appId));
+  });
+  window.addEventListener('edgelink:diagnose-app', (event) => {
+    const appId = event && event.detail && event.detail.appId;
+    if (!appId) return;
+    const id = String(appId);
+    openAppDetailModal(id);
+    Promise.resolve(runAppDiagnose(id)).catch(() => {});
+  });
+  window.addEventListener('edgelink:command', handlePaletteCommand);
   document.addEventListener('click', (event) => {
     if (!event.target.closest('.row-menu')) {
       closeAllRowMenus();
@@ -314,9 +497,21 @@ function bindEvents() {
       }
     });
   }
-  document.getElementById('save-config').addEventListener('click', () =>
-    saveConfig().catch((error) => appendLog('保存配置', 'error', error.message)),
-  );
+  document.getElementById('save-config').addEventListener('click', async () => {
+    if (!state.configLoaded) {
+      showToast('配置尚未加载，请先点击重试加载', 'err');
+      setConfigLoadErrorState('配置尚未加载');
+      return;
+    }
+    try {
+      await saveConfig();
+    } catch (error) {
+      setSaveState('保存失败', false);
+      appendLog('保存配置', 'error', error.message);
+      showBanner(`保存失败：${error.message}`, 'err');
+      showToast(`保存失败：${error.message}`, 'err');
+    }
+  });
   document.getElementById('export-config').addEventListener('click', exportConfig);
   document.getElementById('audit-run').addEventListener('click', runAudit);
   document.getElementById('snapshots-refresh').addEventListener('click', refreshSnapshots);
@@ -335,10 +530,14 @@ function bindEvents() {
   document.getElementById('esa-site-select').addEventListener('change', (event) => {
     document.getElementById('esa-site-id').value = event.target.value;
   });
-  // 操作历史：刷新按钮 + 动作/状态筛选
+  // 操作历史：刷新按钮 + 动作/状态/应用/时间范围筛选 + 加载更多 + 导出
   document.getElementById('op-history-refresh')?.addEventListener('click', refreshHistory);
   document.getElementById('op-history-action')?.addEventListener('change', refreshHistory);
   document.getElementById('op-history-status')?.addEventListener('change', refreshHistory);
+  document.getElementById('op-history-app')?.addEventListener('change', refreshHistory);
+  document.getElementById('op-history-range')?.addEventListener('change', refreshHistory);
+  document.getElementById('op-history-more')?.addEventListener('click', loadMoreHistory);
+  document.getElementById('op-history-export')?.addEventListener('click', exportHistoryFile);
   document.getElementById('gateway-origin-scheme').addEventListener('change', (event) => {
     if (event.target.value === 'https') {
       document.getElementById('gateway-enable-tls').checked = true;
@@ -368,6 +567,7 @@ function bindEvents() {
           if (r.ok) {
             showToast(`已重新探测：${id}`, 'ok');
             renderApps();
+            refreshSummary().catch(() => {});
           } else {
             showToast(r.error || '重试失败', 'err');
           }
@@ -642,11 +842,39 @@ function bindEvents() {
       if (typeof window.__perfSetRange === 'function') window.__perfSetRange(range);
     });
   });
+  // G7：性能趋势指标切换（延迟 / 可用率）与当前时间窗 CSV 导出
+  document.querySelectorAll('.perf-mode-btn[data-perf-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.perfMode === 'uptime' ? 'uptime' : 'latency';
+      perfMode = mode;
+      document.querySelectorAll('.perf-mode-btn[data-perf-mode]').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      refreshPerf();
+    });
+  });
+  document.getElementById('perf-export')?.addEventListener('click', () => {
+    try {
+      const result = exportPerfCsv(lastPerfSeries, lastPerfMeta, { range: perfRange });
+      if (!result || result.rows === 0) {
+        showToast('当前时间窗暂无可导出的历史数据', 'warn');
+        return;
+      }
+      appendLog('导出性能数据', 'ok', `已导出 ${result.rows} 条样本：${result.filename}`);
+      showToast(`已导出 ${result.filename}`, 'ok');
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      appendLog('导出性能数据', 'error', message);
+      showToast(`导出 CSV 失败：${message}`, 'err');
+    }
+  });
   document.getElementById('existing-refresh').addEventListener('click', loadExistingRules);
   document.getElementById('existing-enable-all').addEventListener('click', enableAllEsa);
 
-  // 应用搜索/分组过滤
-  document.getElementById('app-search').addEventListener('input', renderApps);
+  // 应用搜索防抖（150-250ms），避免每次输入都重绘卡片并刷新摘要
+  document.getElementById('app-search').addEventListener('input', handleAppSearchInput);
   document.getElementById('app-group-filter').addEventListener('change', renderApps);
   // 批量操作工具区：全选当前可见、批量栏按钮、批量修改字段联动
   document.getElementById('app-select-all').addEventListener('change', (event) => {
@@ -666,6 +894,8 @@ function bindEvents() {
   document.getElementById('app-health-btn').addEventListener('click', runAppHealth);
   // 一键部署：先预演（/api/deploy/plan）→ 弹窗确认 → 携带 planHash 执行
   document.getElementById('deploy-all')?.addEventListener('click', () => deployApps());
+  // 首次配置加载失败后的重试入口
+  document.getElementById('config-retry-load')?.addEventListener('click', () => retryLoadConfig());
 
   // 维护：端口预检 + 巡检差异一键修复（按钮在 audit-result 内动态渲染，用委托）
   document.getElementById('port-precheck').addEventListener('click', runPortPrecheck);
@@ -736,7 +966,7 @@ function bindEvents() {
     if (action === 'import') {
       importLuckyRule(button.dataset.key);
     } else if (action === 'enable-esa') {
-      enableEsaForRule(button.dataset.accel, button.dataset.target);
+      requestEnableEsaForRule(button.dataset.key, button.dataset.domain);
     } else if (action === 'edit-esa') {
       editEsaRecord(button.dataset.recordId, button.dataset.domain);
     } else if (action === 'del-esa') {
@@ -769,7 +999,7 @@ function bindEvents() {
         importLuckyRule(existingBtn.dataset.key);
       } else if (action === 'enable-esa') {
         closeDrawer();
-        enableEsaForRule(existingBtn.dataset.accel, existingBtn.dataset.target);
+        requestEnableEsaForRule(existingBtn.dataset.key, existingBtn.dataset.domain);
       }
       return;
     }
@@ -794,6 +1024,7 @@ function bindEvents() {
     if (event.key === 'Escape') {
       closeExistingLuckyModal();
       closeExistingEsaModal();
+      closeEsaEnableModal();
     }
   });
   document.querySelectorAll('input[name="existing-source"]').forEach((input) => {
@@ -829,6 +1060,12 @@ function bindEvents() {
       field.addEventListener('input', markDirty);
       field.addEventListener('change', markDirty);
     });
+  // BasicAuth 用户行动态增删后补绑输入委托（新增行不会经过上面的初始绑定）
+  const basicAuthUsers = document.getElementById('basic-auth-users');
+  if (basicAuthUsers) {
+    basicAuthUsers.addEventListener('input', markDirty);
+    basicAuthUsers.addEventListener('change', markDirty);
+  }
   window.addEventListener('beforeunload', (event) => {
     if (dirty) {
       event.preventDefault();
@@ -837,13 +1074,56 @@ function bindEvents() {
   });
 }
 
+let swReloading = false;
+let hadServiceWorkerController = false;
+let swUpdateNoticeShown = false;
+
+// 监听 SW 更新：仅当此前已有 controller（即不是首次安装）时 reload 一次，避免首次安装与重复 reload
+function initServiceWorkerUpdateWatch() {
+  if (typeof navigator.serviceWorker.addEventListener !== 'function') return;
+  hadServiceWorkerController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    const previouslyControlled = hadServiceWorkerController;
+    hadServiceWorkerController = true;
+    if (!previouslyControlled || swReloading) return;
+    swReloading = true;
+    showToast('检测到面板新版本，正在刷新页面…', 'ok');
+    window.location.reload();
+  });
+}
+
+function watchServiceWorkerUpdate(registration) {
+  if (!registration) return;
+  const notifyInstalled = () => {
+    if (!navigator.serviceWorker.controller || swUpdateNoticeShown) return;
+    swUpdateNoticeShown = true;
+    showToast('检测到面板新版本，正在应用更新…', 'ok');
+  };
+  if (registration.waiting) notifyInstalled();
+  if (typeof registration.addEventListener !== 'function') return;
+  registration.addEventListener('updatefound', () => {
+    const installing = registration.installing;
+    if (!installing || typeof installing.addEventListener !== 'function') return;
+    installing.addEventListener('statechange', () => {
+      if (installing.state === 'installed') notifyInstalled();
+    });
+  });
+}
+
 // PWA：仅在安全上下文（HTTPS / localhost）且浏览器支持时注册 Service Worker；
 // 失败只告警，不影响面板启动（局域网明文 HTTP 不注册）。
 function registerServiceWorker() {
   if (typeof window !== 'undefined' && window.isSecureContext && 'serviceWorker' in navigator) {
+    initServiceWorkerUpdateWatch();
     try {
-      navigator.serviceWorker.register('/sw.js').catch((error) => {
+      const registerPromise = navigator.serviceWorker.register('/sw.js');
+      registerPromise.catch((error) => {
         console.warn('[EdgeLink] Service Worker 注册失败：', error);
+      });
+      registerPromise.then((registration) => {
+        watchServiceWorkerUpdate(registration);
+      }).catch((error) => {
+        console.warn('[EdgeLink] Service Worker 更新监听失败：', error);
       });
     } catch (error) {
       console.warn('[EdgeLink] Service Worker 注册失败：', error);
@@ -860,27 +1140,27 @@ async function mainInit() {
   document.addEventListener('config-changed', renderApps);
   document.addEventListener('config-changed', refreshQuickStart);
   document.addEventListener('config-changed', () => {
+    refreshSummary().catch(() => {});
+  });
+  document.addEventListener('config-changed', () => {
     dirty = false;
     refreshPanelTokenStatus();
   });
   document.addEventListener('config-changed', loadPresets);
-  // 备份导入/快照恢复失败但本地已恢复：用服务端返回的 config 刷新页面状态，不丢恢复结果
-  document.addEventListener('config-restored', (event) => {
-    const config = event && event.detail && event.detail.config;
-    if (!config) return;
-    setConfig(config);
-    fillFormFromConfig(config);
-    setSaveState('已保存', true);
-    refreshSummary();
-  });
-  // 后台巡检单独保存成功后同步内存配置并清除未保存标记
+  document.addEventListener('config-changed', syncHistoryAppOptions);
+  // 后台巡检单独保存成功后同步内存配置；仅当没有其它字段差异时才清除全局未保存标记
   document.addEventListener('scheduler-saved', (event) => {
     const scheduler = event && event.detail && event.detail.scheduler;
     if (scheduler && state.config) {
       state.config.scheduler = scheduler;
     }
-    dirty = false;
-    setSaveState('已保存', true);
+    if (formMatchesConfig()) {
+      dirty = false;
+      setSaveState('已保存', true);
+    } else {
+      dirty = true;
+      setSaveState('未保存', false);
+    }
   });
   // 通知渠道添加/删除等非输入控件操作通过自定义事件标记未保存
   document.addEventListener('edgelink-dirty', markDirty);
@@ -895,6 +1175,7 @@ async function mainInit() {
     }
   } catch (error) {
     appendLog('加载配置', 'error', error.message);
+    setConfigLoadErrorState(error.message);
   }
   await loadPresets();
   renderApps();
@@ -903,11 +1184,19 @@ async function mainInit() {
   refreshAlerts();
   refreshDdns();
   initBasicAuth();
+  initAlertSettingsUI();
+  initAuditUI();
   initNotifyUI();
   initSchedulerUI();
   initTokensUI();
   initBackupUI();
   initAlertsUI();
+  initTemplatesModal();
+  initCertsUI();
+  initAppCardKeyboard();
+  initCommandPalette({
+    getApps: () => (state.config && Array.isArray(state.config.apps) ? state.config.apps : []),
+  });
   renderBasicAuth(state.config);
   loadExistingRules();
   refreshIcons();
@@ -918,6 +1207,18 @@ async function mainInit() {
   startLogStream();
   refreshPerf();
 }
+
+// 备份导入/快照恢复失败但本地已恢复：用服务端返回的 config 刷新页面状态，不丢恢复结果。
+// 在模块加载时注册（不依赖 mainInit 完成），确保任何时机的恢复事件都能刷新配置与告警设置面板。
+document.addEventListener('config-restored', (event) => {
+  const config = event && event.detail && event.detail.config;
+  if (!config) return;
+  setConfig(config);
+  fillFormFromConfig(config);
+  setSaveState('已保存', true);
+  refreshSummary();
+});
+
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', mainInit);
 } else {
@@ -1022,17 +1323,25 @@ function startAutoRefresh() {
   });
 }
 
-/* ---------- 性能图：60s 自动刷新（首页纯展示，无手动按钮） ---------- */
+let perfBusy = false;
+let perfMode = 'latency';
+let perfRange = '1h';
+// 性能图当前时间范围（默认 1h）
+let perfRangeMs = 60 * 60 * 1000;
+// 最近一次 refreshPerf 的当前时间窗 :cdn 序列与元信息（供模式切换 / CSV 导出复用）
+let lastPerfSeries = {};
+let lastPerfMeta = {};
+
+/* 性能图：60s 自动刷新（首页纯展示，无手动按钮） */
 // 把切换器暴露成全局：charts.js 改完后 main.js 仍可触发局部重渲染
 window.__perfSetRange = (range) => {
   const map = { '1h': 60 * 60 * 1000, '24h': 24 * 60 * 60 * 1000, '7d': 7 * 24 * 60 * 60 * 1000 };
-  perfRangeMs = map[range] || perfRangeMs;
+  if (map[range]) {
+    perfRange = range;
+    perfRangeMs = map[range];
+  }
   refreshPerf();
 };
-
-let perfBusy = false;
-// 性能图当前时间范围（默认 1h）
-let perfRangeMs = 60 * 60 * 1000;
 
 async function refreshPerf() {
   if (perfBusy) return;
@@ -1051,7 +1360,8 @@ async function refreshPerf() {
     }
     // 延迟历史展示所有有历史点的应用（包括当前失败的应用；失败样本由图表标红/断点标红），
     // nas 不再探测，遗留 :nas 序列一律忽略
-    const cutoff = Date.now() - perfRangeMs;
+    const nowMs = Date.now();
+    const cutoff = nowMs - perfRangeMs;
     const filteredSeries = {};
     for (const [key, points] of Object.entries(history.series || {})) {
       if (!key.endsWith(':cdn')) continue; // nas.* 序列不再展示
@@ -1062,7 +1372,14 @@ async function refreshPerf() {
     for (const r of health.results || []) {
       meta[r.id] = { name: r.name };
     }
-    renderPerfLineChart(document.getElementById('perf-line-chart'), filteredSeries, meta);
+    lastPerfSeries = filteredSeries;
+    lastPerfMeta = meta;
+    renderPerfLineChart(document.getElementById('perf-line-chart'), filteredSeries, meta, {
+      mode: perfMode,
+      rangeMs: perfRangeMs,
+      range: perfRange,
+      now: nowMs,
+    });
   } finally {
     perfBusy = false;
   }

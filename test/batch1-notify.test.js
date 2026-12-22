@@ -529,15 +529,20 @@ test('channelTargetUrl/validateChannel：4 种渠道 URL 构造、必填项与�
   );
 });
 
-test('NOTIFY_EVENTS 包含 7 个事件常量', () => {
+test('NOTIFY_EVENTS 包含 12 个事件常量（F6 新增 deploy_rollback / deploy_rollback_failed）', () => {
   assert.deepEqual(NOTIFY_EVENTS, [
     'app_down',
     'app_up',
     'deploy_failed',
     'deploy_partial',
+    'deploy_rollback',
+    'deploy_rollback_failed',
     'cert_expiring',
     'audit_issue',
     'ddns_error',
+    'alert_reminder',
+    'alert_escalated',
+    'backup_failed',
   ]);
   assert.equal(path.dirname(STATE_FILE), tmpDir, '状态文件应落在配置同目录');
 });

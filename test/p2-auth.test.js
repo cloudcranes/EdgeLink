@@ -118,14 +118,14 @@ test('只带 query ?token= 而无请求头返回 401（防止回归）', () => {
   assert.equal(res.body.ok, false);
 });
 
-test('连续 10 次错误口令后第 11 次即使带正确口令也返回 429 且带 Retry-After', () => {
+test('连续 10 次错误口令后第 11 次错误口令返回 429 且带 Retry-After；正确口令仍放行', () => {
   const ip = '10.0.0.4';
   for (let i = 0; i < 10; i += 1) {
     const { res, nextCalls } = invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip }));
     assert.equal(nextCalls, 0);
     assert.equal(res.statusCode, 401, `第 ${i + 1} 次错误口令应为 401`);
   }
-  const { res, nextCalls } = invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip }));
+  const { res, nextCalls } = invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip }));
   assert.equal(nextCalls, 0);
   assert.equal(res.statusCode, 429);
   assert.equal(res.body.ok, false);
@@ -137,6 +137,10 @@ test('连续 10 次错误口令后第 11 次即使带正确口令也返回 429 �
   // 响应体不得回显口令
   assert.ok(!JSON.stringify(res.body).includes(TOKEN));
   assert.ok(!JSON.stringify(res.body).includes(WRONG_TOKEN));
+  // A5：正确口令先校验后限速，不受该 IP 失败计数阻断
+  const ok = invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip }));
+  assert.equal(ok.nextCalls, 1);
+  assert.equal(ok.res.statusCode, 200);
 });
 
 test('_resetAuthRateLimit() 清空计数后正确口令再次放行', () => {
@@ -144,7 +148,7 @@ test('_resetAuthRateLimit() 清空计数后正确口令再次放行', () => {
   for (let i = 0; i < 10; i += 1) {
     invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip }));
   }
-  assert.equal(invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip })).res.statusCode, 429);
+  assert.equal(invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip })).res.statusCode, 429);
   _resetAuthRateLimit();
   const { res, nextCalls } = invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip }));
   assert.equal(nextCalls, 1);
@@ -171,19 +175,23 @@ test('限速按 IP 隔离：某 IP 达上限不影响其他 IP', () => {
   for (let i = 0; i < 10; i += 1) {
     invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip: ipA }));
   }
-  assert.equal(invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip: ipA })).res.statusCode, 429);
+  assert.equal(invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip: ipA })).res.statusCode, 429);
   const other = invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip: '10.0.1.2' }));
   assert.equal(other.nextCalls, 1);
   assert.equal(other.res.statusCode, 200);
 });
 
-test('全局 60 秒失败达到 100 次后新 IP 也返回 429', () => {
+test('全局 60 秒失败达到 100 次后新 IP 错误口令返回 429；正确口令仍放行', () => {
   for (let i = 0; i < 100; i += 1) {
     const ip = `10.0.2.${i + 1}`;
     const { res } = invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip }));
     assert.equal(res.statusCode, 401, `第 ${i + 1} 次失败应为 401`);
   }
-  const { res, nextCalls } = invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip: '10.0.2.250' }));
+  // A5：全局失败阈值只限制无效凭据；正确口令先校验后限速，仍应放行
+  const ok = invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip: '10.0.2.250' }));
+  assert.equal(ok.nextCalls, 1);
+  assert.equal(ok.res.statusCode, 200);
+  const { res, nextCalls } = invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip: '10.0.2.250' }));
   assert.equal(nextCalls, 0);
   assert.equal(res.statusCode, 429);
   assert.match(res.headers['retry-after'], /^[1-9]\d*$/);
@@ -194,7 +202,7 @@ test('未配置口令时不限速：口令为空直接放行（即使同 IP 已�
   for (let i = 0; i < 10; i += 1) {
     invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip }));
   }
-  assert.equal(invoke(makeReq({ headers: { 'X-Panel-Token': TOKEN }, ip })).res.statusCode, 429);
+  assert.equal(invoke(makeReq({ headers: { 'X-Panel-Token': WRONG_TOKEN }, ip })).res.statusCode, 429);
   writePanelToken('');
   const { res, nextCalls } = invoke(makeReq({ ip }));
   assert.equal(nextCalls, 1);

@@ -107,6 +107,27 @@
 
         <!-- 全局结果提示：所有页面可见（设置页生成口令、测试连接等也会用到） -->
         <div id="deploy-result" class="result-banner" role="status" aria-live="polite" hidden></div>
+        <!-- 部署后回滚（F6）：部署响应含 snapshotFile 时显示 -->
+        <div id="deploy-rollback-offer" class="deploy-rollback-offer" role="status" aria-live="polite" hidden>
+          <div class="deploy-rollback-info">
+            <i data-lucide="history"></i>
+            <span id="deploy-rollback-text"></span>
+          </div>
+          <div class="deploy-rollback-actions">
+            <button id="deploy-rollback-btn" class="btn btn-secondary" type="button">
+              <i data-lucide="rotate-ccw"></i>
+              <span>回滚此次部署</span>
+            </button>
+            <span id="deploy-rollback-status" class="deploy-rollback-status" aria-live="polite"></span>
+          </div>
+        </div>
+        <!-- 首次配置加载失败：禁止保存/添加/部署并提供重试入口，避免空配置覆盖磁盘 -->
+        <div id="config-load-error" class="result-banner err" role="alert" hidden>
+          <span id="config-load-error-text"></span>
+          <button id="config-retry-load" class="btn btn-ghost" type="button">
+            <i data-lucide="refresh-cw"></i><span>重试加载</span>
+          </button>
+        </div>
 
         <!-- ============ 概览页 ============ -->
         <section id="page-overview" class="page" data-page="overview">
@@ -152,11 +173,11 @@
                     <div class="health-metric-label">Lucky</div>
                   </div>
                 </div>
-                <div class="health-metric">
+                <div class="health-metric health-metric-clickable" id="health-metric-cert-card" role="button" tabindex="0" aria-label="查看证书状态详情" title="查看证书状态详情">
                   <div class="health-metric-icon"><i data-lucide="shield-check"></i></div>
                   <div class="health-metric-body">
                     <div class="health-metric-value" id="health-metric-cert">-</div>
-                    <div class="health-metric-label">证书</div>
+                    <div class="health-metric-label">证书 <i data-lucide="chevron-right" class="health-metric-more"></i></div>
                   </div>
                 </div>
               </div>
@@ -182,15 +203,25 @@
           <section class="perf-block">
             <div class="perf-block-head">
               <h2 class="perf-block-title"><i data-lucide="activity"></i>性能趋势</h2>
-              <div class="perf-block-range" role="group" aria-label="时间范围">
-                <button class="perf-range-btn active" data-perf-range="1h" type="button">1h</button>
-                <button class="perf-range-btn" data-perf-range="24h" type="button">24h</button>
-                <button class="perf-range-btn" data-perf-range="7d" type="button">7d</button>
+              <div class="perf-block-controls">
+                <div class="perf-mode-group" id="perf-mode-group" role="group" aria-label="图表指标">
+                  <button class="perf-mode-btn active" data-perf-mode="latency" type="button" aria-pressed="true" title="显示各应用延迟趋势">延迟</button>
+                  <button class="perf-mode-btn" data-perf-mode="uptime" type="button" aria-pressed="false" title="显示各应用可用率趋势">可用率</button>
+                </div>
+                <div class="perf-block-range" role="group" aria-label="时间范围">
+                  <button class="perf-range-btn active" data-perf-range="1h" type="button">1h</button>
+                  <button class="perf-range-btn" data-perf-range="24h" type="button">24h</button>
+                  <button class="perf-range-btn" data-perf-range="7d" type="button">7d</button>
+                </div>
+                <button id="perf-export" class="btn btn-secondary btn-sm" type="button" title="导出当前时间窗口各应用性能序列为 CSV">
+                  <i data-lucide="download"></i><span>导出 CSV</span>
+                </button>
               </div>
             </div>
             <div id="perf-line-chart" class="perf-line-chart">
               <div class="empty-state"><i data-lucide="activity"></i><span>暂无历史数据，多次「连通自检」后自动累计。</span></div>
             </div>
+            <div id="perf-tooltip" class="perf-tooltip" role="tooltip" hidden></div>
           </section>
 
           <details class="ddns-panel" open>
@@ -288,6 +319,9 @@
                 <button id="app-save-template" class="btn btn-secondary" type="button" title="将当前表单字段保存为自定义模板">
                   <i data-lucide="bookmark-plus"></i><span>另存为模板</span>
                 </button>
+                <button id="app-manage-templates" class="btn btn-secondary" type="button" title="查看内置预设并新建、编辑、删除自定义模板">
+                  <i data-lucide="settings-2"></i><span>管理模板</span>
+                </button>
               </div>
               <div class="app-fields">
                 <label>
@@ -296,7 +330,9 @@
                 </label>
                 <label>
                   域名前缀
-                  <input id="app-prefix" type="text" placeholder="example" autocapitalize="off" autocorrect="off" spellcheck="false" title="如 example → example.nas.alanmaster.top" />
+                  <input id="app-prefix" type="text" placeholder="example" maxlength="253" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="app-prefix-hint app-prefix-error" title="单级域名前缀，仅允许字母、数字与连字符（如 example → example.nas.alanmaster.top）；不能填写完整域名，留空表示由自定义域名或 legacy 域名接管" />
+                  <span id="app-prefix-hint" class="hint">单级前缀（字母、数字与连字符），不能填写完整域名；legacy 应用留空即可，如需迁移请在自定义域名中填写后保存</span>
+                  <span id="app-prefix-error" class="hint" role="alert" hidden></span>
                 </label>
                 <label>
                   内网服务
@@ -328,6 +364,7 @@
                     自定义域名（可选）
                     <input id="app-custom-domain" type="text" placeholder="git.example.com" autocapitalize="off" autocorrect="off" spellcheck="false" />
                     <span class="hint">留空则使用 {prefix}.cdn.{root}；设置后 Lucky 反代域名与 ESA 加速域名改用该域名，CNAME 指向回源域名 {prefix}.nas.{root}</span>
+                    <span id="app-legacy-hint" class="hint" hidden></span>
                   </label>
                   <label>
                     路径前缀（实验性）
@@ -410,6 +447,23 @@
                 <i data-lucide="plug-zap"></i>
                 <span>测试连接</span>
               </button>
+              <div class="sub-section">
+                <div class="sub-title"><i data-lucide="radio"></i>DDNS 任务映射</div>
+                <p class="settings-tip">按 Lucky DDNS 任务的 TaskKey 映射到 ipv6 / esa / other；留空表示未映射。下方候选来自概览页任务列表，也可直接输入当前 TaskKey。</p>
+                <label>
+                  IPv6（AAAA）任务 Key
+                  <input id="lucky-ddns-task-ipv6" type="text" list="lucky-ddns-task-options" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="选择或输入 IPv6 任务 Key" />
+                </label>
+                <label>
+                  ESA（CNAME）任务 Key
+                  <input id="lucky-ddns-task-esa" type="text" list="lucky-ddns-task-options" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="选择或输入 ESA 任务 Key" />
+                </label>
+                <label>
+                  其它任务 Key（可选）
+                  <input id="lucky-ddns-task-other" type="text" list="lucky-ddns-task-options" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="选择或输入其它任务 Key" />
+                </label>
+                <datalist id="lucky-ddns-task-options"></datalist>
+              </div>
             </section>
 
             <section class="settings-card">
@@ -498,6 +552,21 @@
               </label>
             </section>
 
+            <section class="settings-card" id="deploy-card">
+              <h2><i data-lucide="rocket"></i>部署与回滚</h2>
+              <p class="settings-tip">部署前会自动保存配置快照；开启自动回滚后，部署后的连通性验证在超时时间内未通过时会自动恢复到部署前快照。部署完成响应包含快照时，也可在页面顶部手动「回滚此次部署」。</p>
+              <div class="toggle-row">
+                <label class="toggle">
+                  <input id="deploy-auto-rollback" type="checkbox" />
+                  启用部署失败自动回滚
+                </label>
+              </div>
+              <label>
+                部署后验证超时（秒，5–300）
+                <input id="deploy-verify-timeout" type="number" min="5" max="300" step="1" inputmode="numeric" placeholder="60" />
+              </label>
+            </section>
+
             <section class="settings-card">
               <h2><i data-lucide="shield"></i>面板访问</h2>
               <p class="settings-tip">开启后访问面板需要口令（浏览器记住一次，刷新后需重新输入）。局域网暴露时建议开启。</p>
@@ -545,6 +614,10 @@
                     <option value="bark">Bark</option>
                     <option value="telegram">Telegram</option>
                     <option value="serverchan">ServerChan</option>
+                    <option value="smtp">SMTP 邮件</option>
+                    <option value="wecom">企业微信</option>
+                    <option value="dingtalk">钉钉</option>
+                    <option value="feishu">飞书</option>
                   </select>
                 </label>
                 <label>
@@ -552,18 +625,63 @@
                   <input id="notify-channel-name" type="text" autocomplete="off" placeholder="例如：家庭群" />
                 </label>
               </div>
-              <label>
-                Webhook 地址 / 自定义 API 基址（Bark/Telegram/ServerChan 留空用官方地址）
+              <label id="notify-url-field">
+                Webhook 地址 / 自定义 API 基址（Bark/Telegram/ServerChan 留空用官方地址；企业微信/钉钉/飞书填机器人 Webhook URL）
                 <input id="notify-channel-url" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://example.com/webhook" />
               </label>
-              <div class="field-row">
+              <div id="notify-legacy-fields">
+                <div class="field-row">
+                  <label>
+                    Token / Device Key
+                    <input id="notify-channel-token" type="password" autocomplete="off" />
+                  </label>
+                  <label>
+                    Telegram Chat ID
+                    <input id="notify-channel-chatid" type="text" autocomplete="off" placeholder="Telegram 专用" />
+                  </label>
+                </div>
+              </div>
+              <div id="notify-secret-field" hidden>
                 <label>
-                  Token / Device Key
-                  <input id="notify-channel-token" type="password" autocomplete="off" />
+                  加签 Secret（钉钉 / 飞书机器人可选）
+                  <input id="notify-channel-secret" type="password" autocomplete="off" placeholder="未开启加签可留空" />
                 </label>
-                <label>
-                  Telegram Chat ID
-                  <input id="notify-channel-chatid" type="text" autocomplete="off" placeholder="Telegram 专用" />
+              </div>
+              <div id="notify-smtp-fields" hidden>
+                <div class="field-row">
+                  <label>
+                    SMTP 主机
+                    <input id="notify-channel-host" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="smtp.example.com" />
+                  </label>
+                  <label>
+                    端口
+                    <input id="notify-channel-port" type="number" min="1" max="65535" inputmode="numeric" placeholder="465" />
+                  </label>
+                </div>
+                <div class="settings-tip" id="notify-smtp-port-hint">端口留空时默认使用 465（TLS/SSL 加密连接）。</div>
+                <div class="field-row">
+                  <label>
+                    用户名
+                    <input id="notify-channel-user" type="text" autocomplete="off" placeholder="user@example.com" />
+                  </label>
+                  <label>
+                    密码
+                    <input id="notify-channel-pass" type="password" autocomplete="off" />
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label>
+                    发件人
+                    <input id="notify-channel-from" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="alert@example.com" />
+                  </label>
+                  <label>
+                    收件人（逗号分隔）
+                    <input id="notify-channel-to" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="ops@example.com" />
+                  </label>
+                </div>
+                <label class="toggle">
+                  <input id="notify-channel-secure" type="checkbox" checked />
+                  TLS 加密连接（secure）
                 </label>
               </div>
               <div class="notify-events">
@@ -580,6 +698,18 @@
                   <i data-lucide="plus"></i>
                   <span>添加渠道</span>
                 </button>
+              </div>
+              <div class="sub-section" id="notify-history-section">
+                <div class="sub-title"><i data-lucide="history"></i>最近投递历史</div>
+                <div class="settings-btns">
+                  <button id="notify-history-refresh" class="btn btn-ghost" type="button">
+                    <i data-lucide="refresh-cw"></i>
+                    <span>刷新投递历史</span>
+                  </button>
+                </div>
+                <div id="notify-history" class="notify-history" aria-live="polite">
+                  <div class="empty-state"><i data-lucide="inbox"></i><span>暂无投递记录</span></div>
+                </div>
               </div>
             </section>
 
@@ -614,6 +744,12 @@
                 <label>
                   每轮最多自愈条数（0–50）
                   <input id="scheduler-autoheal-max" type="number" min="0" max="50" step="1" inputmode="numeric" placeholder="3" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label>
+                  自动备份间隔（秒，0 关闭，300–2592000）
+                  <input id="scheduler-backup-interval" type="number" min="0" max="2592000" step="1" inputmode="numeric" placeholder="86400" />
                 </label>
               </div>
               <div class="settings-btns">
@@ -654,11 +790,116 @@
                   <input id="alerts-fail-threshold" type="number" min="1" max="20" step="1" inputmode="numeric" placeholder="2" />
                 </label>
               </div>
+              <div class="sub-section" id="alerts-settings-section">
+                <div class="sub-title"><i data-lucide="repeat"></i>重复提醒与升级</div>
+                <div class="field-row">
+                  <label>
+                    重复提醒间隔（分钟）
+                    <input id="alerts-renotify-min" type="number" min="0" max="1440" step="1" inputmode="numeric" placeholder="30" />
+                  </label>
+                  <label>
+                    最大重复提醒次数
+                    <input id="alerts-max-reminders" type="number" min="0" max="20" step="1" inputmode="numeric" placeholder="3" />
+                  </label>
+                  <label>
+                    升级等待（分钟）
+                    <input id="alerts-escalate-after-min" type="number" min="0" max="1440" step="1" inputmode="numeric" placeholder="60" />
+                  </label>
+                </div>
+                <div class="sub-title"><i data-lucide="calendar-off"></i>维护窗口（静默告警）</div>
+                <p class="settings-tip">维护窗口期间匹配的告警将被静默（除非勾选「静默时仍通知严重告警」）；起止时间按本地时间填写，保存时转为 ISO 时间。</p>
+                <div id="alert-maintenance-windows" class="alert-mw-list">
+                  <div class="empty-state"><i data-lucide="calendar-off"></i><span>暂无维护窗口</span></div>
+                </div>
+                <div class="settings-btns">
+                  <button id="alert-maintenance-add" class="btn btn-secondary" type="button">
+                    <i data-lucide="plus"></i>
+                    <span>添加维护窗口</span>
+                  </button>
+                  <button id="alerts-settings-save" class="btn btn-primary" type="button">
+                    <i data-lucide="save"></i>
+                    <span>保存告警设置</span>
+                  </button>
+                </div>
+                <div id="alerts-settings-status" class="settings-tip" aria-live="polite"></div>
+              </div>
+            </section>
+
+            <section class="settings-card" id="audit-card">
+              <h2><i data-lucide="send"></i>审计外送</h2>
+              <p class="settings-tip">将操作审计日志外送到 Webhook 或 Syslog；默认禁止向本机或内网地址发送，确需内网目标请显式勾选「允许内网目标」。</p>
+              <div class="toggle-row">
+                <label class="toggle">
+                  <input id="audit-enabled" type="checkbox" />
+                  启用审计外送
+                </label>
+                <label class="toggle">
+                  <input id="audit-allow-private" type="checkbox" />
+                  允许内网目标
+                </label>
+              </div>
+              <div class="field-row">
+                <label>
+                  外送类型
+                  <select id="audit-sink-type">
+                    <option value="webhook">Webhook</option>
+                    <option value="syslog">Syslog</option>
+                  </select>
+                </label>
+                <label>
+                  Syslog 协议
+                  <select id="audit-sink-protocol">
+                    <option value="udp">UDP</option>
+                    <option value="tcp">TCP</option>
+                  </select>
+                </label>
+              </div>
+              <div id="audit-sink-webhook-fields" data-audit-fields="webhook">
+                <label>
+                  Webhook URL
+                  <input id="audit-sink-url" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://example.com/audit" />
+                </label>
+              </div>
+              <div id="audit-sink-syslog-fields" data-audit-fields="syslog" hidden>
+                <div class="field-row">
+                  <label>
+                    Syslog 主机
+                    <input id="audit-sink-host" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="log.example.com" />
+                  </label>
+                  <label>
+                    Syslog 端口
+                    <input id="audit-sink-port" type="number" min="1" max="65535" inputmode="numeric" placeholder="514" />
+                  </label>
+                </div>
+              </div>
+              <label>
+                外送鉴权密钥（保存后显示掩码，留空保持旧值）
+                <input id="audit-sink-secret" type="password" autocomplete="off" placeholder="********" />
+              </label>
+              <div class="settings-btns">
+                <button id="audit-test" class="btn btn-secondary" type="button">
+                  <i data-lucide="send"></i>
+                  <span>发送测试</span>
+                </button>
+              </div>
+              <div id="audit-test-result" class="settings-tip" aria-live="polite"></div>
+              <div class="sub-section" id="audit-failures-section">
+                <div class="sub-title"><i data-lucide="history"></i>最近鉴权失败</div>
+                <div class="settings-btns">
+                  <button id="audit-failures-refresh" class="btn btn-ghost" type="button">
+                    <i data-lucide="refresh-cw"></i>
+                    <span>刷新鉴权失败记录</span>
+                  </button>
+                </div>
+                <div id="audit-failures" class="audit-failures" aria-live="polite">
+                  <div class="empty-state"><i data-lucide="inbox"></i><span>暂无鉴权失败记录</span></div>
+                </div>
+              </div>
             </section>
 
             <section class="settings-card" id="tokens-card">
               <h2><i data-lucide="key-round"></i>API Token</h2>
-              <p class="settings-tip">为脚本/自动化创建分权 API Token：read 只读（查看状态、日志、巡检等）；ops 运维写（部署、应用编辑、主题与巡检配置）；admin 管理（全部权限，含配置导入导出、Token 管理、快照恢复、应用删除与残留清理）。明文仅在创建时显示一次，可设置过期天数并随时吊销。</p>
+              <p class="settings-tip">为脚本/自动化创建分权 API Token：read 只读（查看状态、日志、巡检等）；ops 运维写（部署、应用编辑、主题与巡检配置）；admin 管理（全部权限，含配置导入导出、Token 管理、快照恢复、应用删除与残留清理）；metrics（只读指标，仅可访问指标端点）。可为令牌限定应用范围与每分钟请求次数；明文仅在创建时显示一次，可设置过期天数并随时吊销。</p>
               <div class="field-row">
                 <label>
                   令牌名称
@@ -667,6 +908,12 @@
                 <label>
                   过期天数（1–3650，留空永不过期）
                   <input id="token-expires-days" type="number" min="1" max="3650" step="1" inputmode="numeric" placeholder="留空永不过期" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label>
+                  每令牌限流（次/分钟，0–600，0 表示不限）
+                  <input id="token-rate-limit" type="number" min="0" max="600" step="1" inputmode="numeric" placeholder="0（不限）" />
                 </label>
               </div>
               <div class="toggle-row">
@@ -682,6 +929,15 @@
                   <input id="token-scope-admin" type="checkbox" />
                   admin（管理）
                 </label>
+                <label class="toggle">
+                  <input id="token-scope-metrics" type="checkbox" />
+                  metrics（只读指标）
+                </label>
+              </div>
+              <div class="sub-section token-apps-section">
+                <div class="sub-title"><i data-lucide="layout-grid"></i>应用范围</div>
+                <p class="settings-tip">勾选该令牌可访问的应用；不勾选任何应用 = 全部应用（含以后新增的应用）。</p>
+                <div id="token-apps" class="token-apps"></div>
               </div>
               <div class="settings-btns">
                 <button id="token-create" class="btn btn-primary" type="button">
@@ -757,6 +1013,107 @@
                 </label>
                 <div id="backup-preview-result" class="backup-preview" hidden></div>
               </div>
+              <div class="sub-section" id="backup-auto-section">
+                <div class="sub-title"><i data-lucide="clock-arrow-down"></i>自动备份</div>
+                <p class="settings-tip">按「后台巡检」中的自动备份间隔定时导出数据卷；保留最近若干份，可在此立即备份或刷新列表。自动备份加密口令读取环境变量 EDGELINK_BACKUP_PASSPHRASE（不保存在配置中）。</p>
+                <div class="field-row">
+                  <label>
+                    保留份数（1–50）
+                    <input id="backup-keep-copies" type="number" min="1" max="50" step="1" inputmode="numeric" placeholder="7" />
+                  </label>
+                  <label class="toggle backup-auto-encrypt-toggle">
+                    <input id="backup-auto-encrypt" type="checkbox" />
+                    自动备份加密（口令取自环境变量 EDGELINK_BACKUP_PASSPHRASE）
+                  </label>
+                </div>
+                <div class="settings-btns">
+                  <button id="backup-auto-run" class="btn btn-secondary" type="button">
+                    <i data-lucide="database-backup"></i>
+                    <span>立即备份</span>
+                  </button>
+                  <button id="backup-auto-refresh" class="btn btn-ghost" type="button">
+                    <i data-lucide="refresh-cw"></i>
+                    <span>刷新自动备份</span>
+                  </button>
+                </div>
+                <div id="backup-auto-result" class="backup-action-result" aria-live="polite"></div>
+                <div class="settings-tip">最近一次运行状态：</div>
+                <div id="backup-auto-state" class="backup-auto-state" aria-live="polite">正在加载自动备份状态…</div>
+                <div id="backup-auto-list" class="backup-auto-list" aria-live="polite">正在加载自动备份列表…</div>
+              </div>
+              <div class="sub-section" id="backup-remote-section">
+                <div class="sub-title"><i data-lucide="cloud-upload"></i>远端备份目标</div>
+                <div class="toggle-row">
+                  <label class="toggle">
+                    <input id="backup-remote-enabled" type="checkbox" />
+                    启用远端备份（WebDAV / S3）
+                  </label>
+                  <label class="toggle">
+                    <input id="backup-remote-allow-private" type="checkbox" />
+                    允许内网/本机目标
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label>
+                    远端类型
+                    <select id="backup-remote-type">
+                      <option value="webdav">WebDAV</option>
+                      <option value="s3">S3 兼容存储</option>
+                    </select>
+                  </label>
+                  <label>
+                    远端地址 URL / Endpoint
+                    <input id="backup-remote-url" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://dav.example.com/backups" />
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label>
+                    用户名（WebDAV）
+                    <input id="backup-remote-username" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                  </label>
+                  <label>
+                    密码（WebDAV，支持 MASK 保留原值）
+                    <input id="backup-remote-password" type="password" autocomplete="new-password" placeholder="留空或保持掩码不修改" />
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label>
+                    Bucket（S3）
+                    <input id="backup-remote-bucket" type="text" autocomplete="off" spellcheck="false" />
+                  </label>
+                  <label>
+                    Region（S3）
+                    <input id="backup-remote-region" type="text" autocomplete="off" spellcheck="false" placeholder="us-east-1" />
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label>
+                    Endpoint（S3）
+                    <input id="backup-remote-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="https://s3.example.com" />
+                  </label>
+                  <label>
+                    路径前缀
+                    <input id="backup-remote-path-prefix" type="text" autocomplete="off" spellcheck="false" placeholder="edgelink/backups" />
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label>
+                    AccessKey ID（S3）
+                    <input id="backup-remote-access-key-id" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
+                  </label>
+                  <label>
+                    AccessKey Secret（S3，支持 MASK 保留原值）
+                    <input id="backup-remote-access-key-secret" type="password" autocomplete="new-password" placeholder="留空或保持掩码不修改" />
+                  </label>
+                </div>
+                <div class="settings-btns">
+                  <button id="backup-test-remote" class="btn btn-secondary" type="button">
+                    <i data-lucide="plug-flask"></i>
+                    <span>测试远端</span>
+                  </button>
+                </div>
+                <div id="backup-remote-result" class="backup-action-result" aria-live="polite"></div>
+              </div>
             </section>
           </div>
 
@@ -797,16 +1154,28 @@
             <div class="history-head">
               <h3 id="op-history-title">操作历史</h3>
               <div class="history-controls">
+                <select id="op-history-app" aria-label="按应用筛选">
+                  <option value="">全部应用</option>
+                </select>
+                <select id="op-history-range" aria-label="按时间范围筛选">
+                  <option value="today">今天</option>
+                  <option value="7d">近 7 天</option>
+                  <option value="30d">近 30 天</option>
+                  <option value="all" selected>全部</option>
+                </select>
                 <select id="op-history-action" aria-label="按操作动作筛选">
                   <option value="">全部动作</option>
                   <option value="deploy">部署</option>
+                  <option value="deploy_rollback">回滚部署</option>
                   <option value="app_patch">编辑应用</option>
                   <option value="app_delete">删除应用</option>
                   <option value="app_import">导入应用</option>
                   <option value="app_batch_patch">批量修改应用</option>
                   <option value="app_batch_delete">批量删除应用</option>
                   <option value="audit_fix">巡检修复</option>
+                  <option value="audit_test">测试审计外送</option>
                   <option value="auto_heal">自动自愈</option>
+                  <option value="alerts_ack_all">全部确认告警</option>
                   <option value="config_save">保存配置</option>
                   <option value="config_import">导入配置</option>
                   <option value="snapshot_restore">恢复快照</option>
@@ -819,7 +1188,9 @@
                   <option value="lucky_proxy_toggle">Lucky 子规则开关</option>
                   <option value="backup_export">导出整体备份</option>
                   <option value="backup_import">导入整体备份</option>
+                  <option value="backup_auto">自动备份</option>
                   <option value="template_save">保存模板</option>
+                  <option value="template_update">更新模板</option>
                   <option value="template_delete">删除模板</option>
                   <option value="token_create">创建 API Token</option>
                   <option value="token_revoke">吊销 API Token</option>
@@ -831,9 +1202,17 @@
                   <option value="partial">partial（部分成功）</option>
                   <option value="failed">failed（失败）</option>
                 </select>
+                <button id="op-history-export" class="btn btn-ghost" type="button">
+                  <i data-lucide="download"></i>
+                  <span>导出</span>
+                </button>
                 <button id="op-history-refresh" class="btn btn-ghost" type="button">
                   <i data-lucide="refresh-cw"></i>
                   <span>刷新</span>
+                </button>
+                <button id="op-history-more" class="btn btn-secondary" type="button" disabled>
+                  <i data-lucide="chevron-down"></i>
+                  <span>加载更多</span>
                 </button>
               </div>
             </div>
@@ -888,10 +1267,21 @@
         </div>
         <div class="modal-body">
           <div class="alerts-toolbar">
-            <button id="alerts-refresh" class="btn btn-ghost" type="button">
-              <i data-lucide="refresh-cw"></i>
-              <span>刷新</span>
-            </button>
+            <div id="alerts-filter" class="segmented" role="group" aria-label="告警状态筛选">
+              <button id="alerts-filter-active" type="button" data-alert-status="active" aria-pressed="false">活跃</button>
+              <button id="alerts-filter-resolved" type="button" data-alert-status="resolved" aria-pressed="false">已恢复</button>
+              <button id="alerts-filter-all" type="button" class="active" data-alert-status="all" aria-pressed="true">全部</button>
+            </div>
+            <div class="alerts-toolbar-actions">
+              <button id="alerts-ack-all" class="btn btn-ghost" type="button" title="确认全部活跃告警">
+                <i data-lucide="check"></i>
+                <span>全部确认</span>
+              </button>
+              <button id="alerts-refresh" class="btn btn-ghost" type="button">
+                <i data-lucide="refresh-cw"></i>
+                <span>刷新</span>
+              </button>
+            </div>
           </div>
           <div id="alerts-list" class="alerts-list"></div>
         </div>
@@ -908,6 +1298,38 @@
           </button>
         </div>
         <div class="modal-body" id="esa-modal-body"></div>
+      </div>
+    </div>
+
+    <!-- 手写规则手动开通 ESA 弹窗（显式填写加速域名与回源目标） -->
+    <div id="esa-enable-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="手动开通 ESA 加速域名">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3><i data-lucide="globe"></i><span id="esa-enable-modal-title">手动开通 ESA 加速域名</span></h3>
+          <button id="esa-enable-close" type="button" class="btn btn-ghost icon-only" aria-label="关闭">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div class="modal-body" id="esa-enable-modal-body">
+          <form id="esa-enable-form" class="form">
+            <p class="settings-tip" id="esa-enable-tip"></p>
+            <label>
+              加速域名（站点根域下的单级 .cdn 子域，不能是通配符）
+              <input id="esa-enable-accel" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="app.cdn.example.com" />
+            </label>
+            <label>
+              回源目标（Lucky 规则域名）
+              <input id="esa-enable-target" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="app.nas.example.com" />
+            </label>
+            <p id="esa-enable-error" class="settings-tip" hidden></p>
+            <div class="confirm-actions">
+              <button id="esa-enable-cancel" type="button" class="btn btn-ghost">取消</button>
+              <button id="esa-enable-submit" type="submit" class="btn btn-primary">
+                <i data-lucide="globe"></i><span>开通 ESA</span>
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
     </div>
 
@@ -973,6 +1395,148 @@
             </button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- 差异预览弹窗（快照回滚 / 配置导入共用，依赖 js/diff-ui.js） -->
+    <div id="diff-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="diff-modal-title">
+      <div class="modal-card diff-modal-card">
+        <div class="modal-head">
+          <h3><i data-lucide="git-compare"></i><span id="diff-modal-title">差异预览</span></h3>
+          <button id="diff-modal-close" type="button" class="btn btn-ghost icon-only" data-diff-close aria-label="关闭">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div id="diff-modal-body" class="diff-modal-body"></div>
+          <div id="diff-modal-options" class="diff-modal-options"></div>
+          <div class="confirm-actions">
+            <button id="diff-modal-cancel" type="button" class="btn btn-ghost" data-diff-cancel>取消</button>
+            <button id="diff-modal-ok" type="button" class="btn btn-primary" data-diff-ok>确认</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 证书状态详情弹窗（G3：复用 /api/certs/status 与 /api/certs/refresh） -->
+    <div id="certs-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="certs-modal-title">
+      <div class="modal-card certs-modal-card">
+        <div class="modal-head">
+          <h3 id="certs-modal-title"><i data-lucide="shield-check"></i>证书状态</h3>
+          <button id="certs-close" type="button" class="btn btn-ghost icon-only" data-close-certs aria-label="关闭">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="certs-toolbar">
+            <span id="certs-status" class="certs-status" aria-live="polite"></span>
+            <button id="certs-refresh" type="button" class="btn btn-secondary btn-sm" title="重新采集 ESA 与 Lucky 证书状态">
+              <i data-lucide="refresh-cw"></i><span>立即刷新</span>
+            </button>
+          </div>
+          <div id="certs-body" class="certs-body">
+            <div class="empty-state certs-empty"><i data-lucide="shield-alert"></i><span>暂无证书状态数据，请检查 ESA / Lucky 配置后点击「立即刷新」。</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 模板管理弹窗（G5：内置预设只读 + 自定义模板增删改/导入导出） -->
+    <div id="templates-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="模板管理">
+      <div class="modal-card templates-modal-card">
+        <div class="modal-head">
+          <h3><i data-lucide="layout-template"></i>模板管理</h3>
+          <button id="templates-close" type="button" class="btn btn-ghost icon-only" data-close-templates aria-label="关闭">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="hint templates-hint">内置预设只读；自定义模板可编辑、删除，并可通过 JSON 导出 / 导入（含自定义域名 customDomain）。</p>
+          <div class="templates-toolbar">
+            <button id="template-new" type="button" class="btn btn-primary btn-sm">
+              <i data-lucide="plus"></i><span>新建模板</span>
+            </button>
+            <button id="template-export" type="button" class="btn btn-secondary btn-sm">
+              <i data-lucide="download"></i><span>导出 JSON</span>
+            </button>
+            <button id="template-import-btn" type="button" class="btn btn-secondary btn-sm">
+              <i data-lucide="upload"></i><span>导入 JSON</span>
+            </button>
+            <input id="template-import-file" type="file" accept=".json,application/json" hidden />
+          </div>
+          <div id="template-import-box" class="template-import-box" hidden>
+            <textarea id="template-import-text" rows="5" placeholder='[{"name":"我的模板","group":"工具","customDomain":"example.test"}]' spellcheck="false" aria-label="粘贴模板导入 JSON"></textarea>
+            <div class="template-import-actions">
+              <button id="template-import-confirm" type="button" class="btn btn-primary btn-sm">
+                <i data-lucide="upload"></i><span>确认导入</span>
+              </button>
+            </div>
+          </div>
+          <div id="templates-list" class="templates-list" aria-live="polite"></div>
+          <div id="template-editor" class="template-editor" hidden>
+            <h4 id="template-editor-title" class="template-editor-title">新建自定义模板</h4>
+            <input id="template-editing-id" type="hidden" value="" />
+            <div class="template-editor-grid">
+              <label>
+                模板名称
+                <input id="template-name" type="text" maxlength="60" placeholder="例如：我的面板" />
+              </label>
+              <label>
+                分组
+                <input id="template-group" type="text" placeholder="例如：工具" />
+              </label>
+              <label>
+                自定义域名（customDomain）
+                <input id="template-custom-domain" type="text" placeholder="例如：app.example.com（留空则不启用）" autocapitalize="off" autocorrect="off" spellcheck="false" />
+              </label>
+              <label>
+                路径前缀
+                <input id="template-path-prefix" type="text" placeholder="/panel" autocapitalize="off" autocorrect="off" spellcheck="false" />
+              </label>
+              <label class="template-field-wide">
+                内网服务提示
+                <input id="template-target-hint" type="text" placeholder="127.0.0.1:8787" autocapitalize="off" autocorrect="off" spellcheck="false" />
+              </label>
+            </div>
+            <div class="template-editor-switches">
+              <label class="checkbox-row">
+                <input id="template-lucky-enabled" type="checkbox" checked />
+                <span>启用 Lucky 反向代理</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="template-esa-enabled" type="checkbox" checked />
+                <span>启用 ESA 加速域名</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="template-web-auth" type="checkbox" />
+                <span>启用网页认证</span>
+              </label>
+            </div>
+            <div class="template-editor-footer">
+              <span id="template-status" class="template-status" aria-live="polite"></span>
+              <div class="template-editor-actions">
+                <button id="template-cancel-edit" type="button" class="btn btn-ghost btn-sm">取消</button>
+                <button id="template-save" type="button" class="btn btn-primary btn-sm">
+                  <i data-lucide="save"></i><span>保存模板</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 全局命令面板（G6：Ctrl/Cmd+K） -->
+    <div id="command-palette" class="command-palette hidden" role="dialog" aria-modal="true" aria-label="命令面板" hidden>
+      <div class="command-palette-card">
+        <div class="command-palette-head">
+          <i data-lucide="search" class="command-palette-search-icon"></i>
+          <input id="command-palette-input" class="command-palette-input" type="text" placeholder="搜索应用或动作（↑↓ 选择，Enter 执行，Esc 关闭）" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="命令面板搜索" aria-controls="command-palette-list" aria-autocomplete="list" />
+          <button type="button" class="btn btn-ghost icon-only command-palette-close" data-close-palette aria-label="关闭命令面板">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+        <div id="command-palette-list" class="command-palette-list" role="listbox" aria-label="命令列表"></div>
       </div>
     </div>
 

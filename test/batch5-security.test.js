@@ -379,15 +379,22 @@ test('配置保存：ops 令牌修改面板口令 / 注入 admin Token / 删除�
 });
 
 test('配置保存：ops 令牌仍可保存普通设置与新增应用；admin 仍可改面板口令', async () => {
-  // 普通设置
+  // 普通设置（A3：esa.rootDomain 已改为仅 admin 可改，ops 修改必须 403 且不落盘）
   const r1 = await postJson(
     '/api/config',
-    { config: { panel: { theme: 'neon' }, esa: { rootDomain: 'new-root.top' } } },
+    { config: { panel: { theme: 'neon' } } },
     OPS_PLAIN,
   );
   assert.equal(r1.status, 200, r1.text);
   assert.equal(readCfgFile().panel.theme, 'neon');
-  assert.equal(readCfgFile().esa.rootDomain, 'new-root.top');
+  const rootBefore = readCfgFile().esa.rootDomain;
+  const rRoot = await postJson(
+    '/api/config',
+    { config: { esa: { rootDomain: 'new-root.top' } } },
+    OPS_PLAIN,
+  );
+  assert.equal(rRoot.status, 403, rRoot.text);
+  assert.equal(readCfgFile().esa.rootDomain, rootBefore, 'ops 不得修改 ESA 根域');
 
   // 新增应用（保留既有应用不变）
   const cfg = readCfgFile();

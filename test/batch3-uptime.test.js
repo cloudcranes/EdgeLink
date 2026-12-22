@@ -296,7 +296,7 @@ test('GET /api/apps/:id/history：非法 window 返回 400；应用不存在返�
   assert.match(String(missing.data.error), /找不到应用/);
 });
 
-test('GET /api/apps/:id/history：旧样本缺 ok 以 status > 0 推断；缺 latency 不计入均值与 P95', async () => {
+test('GET /api/apps/:id/history：旧样本缺 ok 按 status>0 且 <500 推断（与前端同口径）；缺 latency 不计入均值与 P95', async () => {
   const now = Date.now();
   writeHistory({
     'app-a:cdn': [
@@ -311,12 +311,12 @@ test('GET /api/apps/:id/history：旧样本缺 ok 以 status > 0 推断；缺 la
   assert.equal(r.data.samples, 4);
   assert.equal(r.data.series[0].ok, true, 'status 200 且缺 ok 应推断为成功');
   assert.equal(r.data.series[1].ok, false, 'status 0 且缺 ok 应推断为失败');
-  assert.equal(r.data.series[2].ok, true, 'status > 0 且缺 ok 按口径推断为成功');
+  assert.equal(r.data.series[2].ok, false, 'status >= 500 且缺 ok 按统一口径推断为失败');
   assert.equal(r.data.series[0].latency, 10);
   assert.equal(r.data.series[1].latency, null, '缺 latency 在 series 中应为 null');
   assert.equal(r.data.avgLatency, 20, '仅 10 与 30 计入均值');
   assert.equal(r.data.p95Latency, 30, '仅 10 与 30 计入 P95');
-  assert.equal(r.data.uptime, 0.75);
+  assert.equal(r.data.uptime, 0.5);
 });
 
 test('GET /api/apps/:id/history：多 label 时优先 cdn，无 cdn 取样本最多的序列', async () => {

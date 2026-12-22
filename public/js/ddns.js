@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { state } from './state.js';
 import { appendLog, confirmDialog, escapeHtml, refreshIcons, showToast } from './ui.js';
 
 // 清除公网解析残留：按前缀直连 alidns 删除对应解析记录
@@ -51,8 +52,20 @@ export async function cleanupResidue(rrPrefix, domainName) {
   }
 }
 
+// 按状态中的 ddnsTasks 映射判断任务承担的角色（ipv6 / esa / other）
+export function ddnsTaskMappingRoles(task, mapping = state.config?.lucky?.ddnsTasks) {
+  const taskKey = String(task?.taskKey || '').trim();
+  const map = mapping && typeof mapping === 'object' ? mapping : {};
+  if (!taskKey) return [];
+  return ['ipv6', 'esa', 'other'].filter((role) => String(map[role] || '').trim() === taskKey);
+}
+
 function renderTaskCard(task) {
   const records = task.records || [];
+  const roles = ddnsTaskMappingRoles(task);
+  const mappingTag = roles.length
+    ? `<span class="tag ddns-map-tag mapped">已映射 ${escapeHtml(roles.join('/'))}</span>`
+    : '<span class="tag ddns-map-tag unmapped">未映射</span>';
   // 每条记录共享同一个主域，去掉表格里的"主域"列，把主域放到 task summary 标签里
   const recordRows = records
     .map(
@@ -86,6 +99,7 @@ function renderTaskCard(task) {
           <span class="tag">${escapeHtml(task.dnsProvider || '')}</span>
           ${sharedRoot ? `<span class="tag">${escapeHtml(sharedRoot)}</span>` : ''}
           <span class="tag">${records.length} 条</span>
+          ${mappingTag}
           ${task.hasNasWildcard ? '<span class="tag nas-tag">含 *.nas 通配</span>' : ''}
         </span>
         <span class="ddns-task-preview">${escapeHtml(summary + more)}</span>
@@ -153,23 +167,27 @@ async function handleDdnsRecordDelete(btn) {
   }
 }
 
+function renderDdnsTaskOptions(tasks) {
+  const options = document.getElementById('lucky-ddns-task-options');
+  if (!options) return;
+  options.innerHTML = tasks
+    .filter((task) => task && task.taskKey)
+    .map(
+      (task) =>
+        `<option value="${escapeHtml(task.taskKey)}">${escapeHtml(task.taskName || task.taskKey)}</option>`,
+    )
+    .join('');
+}
+
 export async function refreshDdns() {
   const container = document.getElementById('ddns-tasks');
   if (!container) return;
   try {
     const json = await api.fetchLuckyDdns();
-    const allTasks = json.tasks || [];
-    // 仅展示面板管理的任务（按名称白名单，大小写不敏感）
-    const allowedNames = ['ipv6', 'esa'];
-    const tasks = allTasks.filter((t) => allowedNames.includes(String(t.taskName || '').trim().toLowerCase()));
-    if (allTasks.length === 0) {
-      container.innerHTML = `<div class="empty-state"><i data-lucide="folder-open"></i><span>暂无 Lucky DDNS 任务（在 Lucky 后台手动创建，DDNS 任务 Key 填到「设置 → Lucky → DDNS 任务」即可自动匹配）</span></div>`;
-      window.lucide?.createIcons();
-      return;
-    }
+    const tasks = Array.isArray(json.tasks) ? json.tasks : [];
+    renderDdnsTaskOptions(tasks);
     if (tasks.length === 0) {
-      const hidden = allTasks.length;
-      container.innerHTML = `<div class="empty-state"><i data-lucide="info"></i><span>无匹配面板管理的任务（仅展示 ipv6 / ESA；当前 Lucky 中 ${hidden} 个任务已隐藏）</span></div>`;
+      container.innerHTML = `<div class="empty-state"><i data-lucide="folder-open"></i><span>暂无 Lucky DDNS 任务（在 Lucky 后台手动创建，DDNS 任务 Key 填到「设置 → Lucky → DDNS 任务」即可自动匹配）</span></div>`;
       window.lucide?.createIcons();
       return;
     }

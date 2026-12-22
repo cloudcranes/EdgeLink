@@ -1,9 +1,11 @@
 // EdgeLink Service Worker：离线应用壳与同源静态资源缓存（无构建，原生实现）
 // 缓存策略：
 //   - 页面导航：network-first，断网回退缓存的 index.html
-//   - 同源静态资源：stale-while-revalidate
+//   - 同源 JS/CSS：network-first（网络失败回退缓存），保证仅改脚本/样式的发布首次打开即用新模块
+//   - 其它同源静态资源（图片/字体/manifest 等）：stale-while-revalidate
 //   - /api、/api/* 与 SSE（text/event-stream）一律直接放行，绝不缓存
-const VERSION = 'edgelink-v1';
+// 版本升级：install 时 skipWaiting + activate 时清理旧缓存并 clients.claim，确保 edgelink-v2 立即接管
+const VERSION = 'edgelink-v2';
 const CACHE_NAME = `edgelink-static-${VERSION}`;
 
 const PRECACHE = [
@@ -23,8 +25,11 @@ const PRECACHE = [
   '/js/api.js',
   '/js/apps.js',
   '/js/backup-ui.js',
+  '/js/certs-ui.js',
   '/js/charts.js',
+  '/js/command-palette.js',
   '/js/ddns.js',
+  '/js/diff-ui.js',
   '/js/existing.js',
   '/js/history.js',
   '/js/main.js',
@@ -81,9 +86,37 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // 同源 JS/CSS：network-first（避免旧模块被 stale-while-revalidate 长期命中）
+  const isCodeAsset = /\.(?:js|css)$/i.test(pathname) || request.destination === 'script' || request.destination === 'style';
+  if (isCodeAsset) {
+    event.respondWith(networkFirstAsset(event));
+    return;
+  }
+
   // 其余同源静态资源：stale-while-revalidate
   event.respondWith(staleWhileRevalidate(event));
 });
+
+// 同源 JS/CSS network-first：先取网络并更新缓存，网络失败时回退缓存
+async function networkFirstAsset(event) {
+  const request = event.request;
+  try {
+    const response = await fetch(request);
+    if (isCacheableStatic(response)) {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.put(request, response.clone());
+    }
+    return response;
+  } catch (error) {
+    const cached = await caches.match(request);
+    if (cached) return cached;
+    return new Response('离线状态下无法加载该资源', {
+      status: 503,
+      statusText: 'Offline',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  }
+}
 
 async function networkFirst(request) {
   const url = new URL(request.url);

@@ -42,10 +42,12 @@ test('未配置 taskKey 时回退 findEsaDdnsTask', () => {
   assert.equal(got.TaskKey, 'T_FALLBACK');
 });
 
-test('配置的 taskKey 在任务列表里找不到时回退 findEsaDdnsTask', () => {
+test('配置的 taskKey 在任务列表里找不到时抛错，不静默回退', () => {
   const fallback = mkTask('T_FALLBACK', [mkCname('agent.cdn')]);
-  const got = findDdnsTaskByType([fallback], 'AAAA', { ipv6: 'T_NONEXIST' });
-  assert.equal(got.TaskKey, 'T_FALLBACK');
+  assert.throws(
+    () => findDdnsTaskByType([fallback], 'AAAA', { ipv6: 'T_NONEXIST' }),
+    /未找到已配置的 Lucky DDNS 任务|T_NONEXIST/,
+  );
 });
 
 test('SRV/CAA/MX 走 other 任务', () => {

@@ -8,6 +8,7 @@ const DEFAULTS = {
   healthIntervalSec: 120,
   auditIntervalSec: 900,
   certIntervalSec: 86400,
+  backupIntervalSec: 86400,
   autoHeal: false,
   autoHealCooldownSec: 600,
   maxHealPerRun: 3,
@@ -47,6 +48,10 @@ export function renderScheduler(config) {
   if (auditEl) {
     auditEl.value = String(pickNumber(scheduler.auditIntervalSec, DEFAULTS.auditIntervalSec));
   }
+  const backupEl = $('scheduler-backup-interval');
+  if (backupEl) {
+    backupEl.value = String(pickNumber(scheduler.backupIntervalSec, DEFAULTS.backupIntervalSec));
+  }
   const autoHealEl = $('scheduler-autoheal');
   if (autoHealEl) autoHealEl.checked = scheduler.autoHeal === true;
   const cooldownEl = $('scheduler-autoheal-cooldown');
@@ -68,6 +73,7 @@ export function gatherScheduler(base = null) {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULTS.enabled,
     healthIntervalSec: pickNumber(src.healthIntervalSec, DEFAULTS.healthIntervalSec),
     auditIntervalSec: pickNumber(src.auditIntervalSec, DEFAULTS.auditIntervalSec),
+    backupIntervalSec: pickNumber(src.backupIntervalSec, DEFAULTS.backupIntervalSec),
     autoHeal: typeof src.autoHeal === 'boolean' ? src.autoHeal : DEFAULTS.autoHeal,
     autoHealCooldownSec: pickNumber(src.autoHealCooldownSec, DEFAULTS.autoHealCooldownSec),
     maxHealPerRun: pickNumber(src.maxHealPerRun, DEFAULTS.maxHealPerRun),
@@ -84,6 +90,7 @@ export function gatherScheduler(base = null) {
     enabled: bool('scheduler-enabled', fallback.enabled),
     healthIntervalSec: num('scheduler-health-interval', fallback.healthIntervalSec),
     auditIntervalSec: num('scheduler-audit-interval', fallback.auditIntervalSec),
+    backupIntervalSec: num('scheduler-backup-interval', fallback.backupIntervalSec),
     autoHeal: bool('scheduler-autoheal', fallback.autoHeal),
     autoHealCooldownSec: num('scheduler-autoheal-cooldown', fallback.autoHealCooldownSec),
     maxHealPerRun: num('scheduler-autoheal-max', fallback.maxHealPerRun),

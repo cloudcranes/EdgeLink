@@ -1,8 +1,54 @@
 import { api } from './api.js';
-import { applyAppStatuses, cdnDomainFor, fillFormFromConfig, gatherConfig, getRootDomain, nasDomainFor, saveConfig, setConfig, state } from './state.js';
+import { applyAppStatuses, cdnDomainFor, fillFormFromConfig, frontHostsFor, gatherConfig, getRootDomain, loadConfig, nasDomainFor, saveConfig, setConfig, state } from './state.js';
 import { appendLog, confirmDialog, copyText, escapeHtml, promptDialog, refreshIcons, setSaveState, showBanner, showToast } from './ui.js';
 import { refreshSummary } from './summary.js';
 const $ = (id) => document.getElementById(id);
+// 与后端 normalizeAppPrefix 一致：单级 DNS label（字母、数字与连字符，首尾须为字母/数字，最长 63）
+const APP_PREFIX_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const LEGACY_APP_FIELD_NAMES = ['externalDomain', 'originDomain', 'originHostHeader'];
+
+// 表单内前缀错误提示（纯文本 textContent，避免动态内容注入 HTML）
+function setPrefixFieldError(message) {
+  const el = $('app-prefix-error');
+  if (!el) return;
+  if (message) {
+    el.textContent = String(message);
+    el.hidden = false;
+  } else {
+    el.textContent = '';
+    el.hidden = true;
+  }
+}
+
+// 编辑 legacy 应用时显示只读历史字段提示（不自动迁移；迁移需用户显式填写自定义域名）
+function renderLegacyFieldHint(app) {
+  const el = $('app-legacy-hint');
+  if (!el) return;
+  const hasCustomDomain = !!(app && String(app.customDomain || '').trim());
+  const fields = hasCustomDomain
+    ? []
+    : LEGACY_APP_FIELD_NAMES.map((key) => {
+        const value = app && app[key];
+        const text = value === null || value === undefined ? '' : String(value).trim();
+        return text ? `${key}=${text}` : '';
+      }).filter(Boolean);
+  if (fields.length === 0) {
+    el.textContent = '';
+    el.hidden = true;
+    return;
+  }
+  el.textContent = `检测到历史字段 ${fields.join('、')}；如需迁移，请在自定义域名中填写后保存`;
+  el.hidden = false;
+}
+
+function clearAppFormHints() {
+  setPrefixFieldError('');
+  const legacyHint = $('app-legacy-hint');
+  if (legacyHint) {
+    legacyHint.textContent = '';
+    legacyHint.hidden = true;
+  }
+}
 
 // 侧边抽屉：openDrawer/closeDrawer 供 apps.js / existing.js / 后续模块复用
 // 当前抽屉应用 id 与诊断请求序号：切换应用/关闭抽屉后丢弃过期诊断响应
@@ -69,6 +115,10 @@ const BATCH_PATCH_LABELS = { group: '分组', luckyEnabled: 'Lucky 反代', esaE
 // 部署进行中标记（所有部署入口共享）与当前未决预演弹窗
 let deployInFlight = false;
 let pendingDeployPlan = null;
+// 部署后回滚（F6）：待回滚的部署前快照、回滚请求进行中标记、按钮绑定标记
+let pendingRollbackSnapshot = '';
+let rollbackInFlight = false;
+let rollbackBound = false;
 
 // 应用分组名：空 group 统一归入「未分组」
 function groupNameOf(app) {
@@ -227,8 +277,6 @@ export function renderApps() {
     .join('');
   syncBatchUi();
   refreshIcons();
-  // 同步刷新异常悬浮按钮（依赖 app.status / lastError）
-  refreshSummary().catch(() => {});
 }
 
 /* ---------- 应用模板 / 预设 ---------- */
@@ -316,6 +364,11 @@ export function applyPreset(preset) {
         ? preset.targetHint
         : DEFAULT_TARGET_PLACEHOLDER;
   }
+  // G5：模板带 customDomain 时一并带出（旧模板无此字段则清空，避免沿用上一个模板的域名）
+  const customDomainEl = $('app-custom-domain');
+  if (customDomainEl) {
+    customDomainEl.value = typeof preset.customDomain === 'string' ? preset.customDomain : '';
+  }
   return true;
 }
 
@@ -337,6 +390,15 @@ export async function saveTemplateFromForm() {
     showToast('模板名称不能超过 60 个字符', 'err');
     return null;
   }
+  const customDomainRaw = ($('app-custom-domain')?.value || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (customDomainRaw) {
+    const domainPattern = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+    if (customDomainRaw.startsWith('*.') || !domainPattern.test(customDomainRaw)) {
+      appendLog('应用模板', 'error', `自定义域名格式错误：${customDomainRaw}`, { 自定义域名: customDomainRaw });
+      showToast(`自定义域名格式错误：${customDomainRaw}`, 'err');
+      return null;
+    }
+  }
   const targetValue = ($('app-target')?.value || '').trim();
   const pathPrefixRaw = ($('app-path-prefix')?.value || '').trim();
   const payload = {
@@ -346,6 +408,7 @@ export async function saveTemplateFromForm() {
     esaEnabled: $('app-esa-enabled')?.checked === true,
     webAuth: $('app-web-auth')?.checked === true,
     pathPrefix: pathPrefixRaw ? pathPrefixRaw.replace(/\/+$/, '') : '',
+    customDomain: customDomainRaw,
   };
   if (targetValue && targetValue.length <= 120) payload.targetHint = targetValue;
   try {
@@ -367,6 +430,674 @@ export async function saveTemplateFromForm() {
     showToast(`保存模板失败：${message}`, 'err');
     return null;
   }
+}
+
+/* G5：自定义模板管理界面（列表 / 新建 / 编辑 / 删除 / 导入导出，含 customDomain） */
+
+const TEMPLATE_DOMAIN_RE = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+const TEMPLATE_PATH_PREFIX_RE = /^\/[A-Za-z0-9._~-]+$/;
+let templateEditingId = '';
+let templatesModalBound = false;
+
+function normalizeTemplateDomain(value) {
+  return String(value === undefined || value === null ? '' : value)
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, '');
+}
+
+function validateTemplateDomain(domain) {
+  if (!domain) return '';
+  if (domain.startsWith('*.') || !TEMPLATE_DOMAIN_RE.test(domain)) {
+    return `自定义域名格式错误：${domain}`;
+  }
+  return '';
+}
+
+function normalizeTemplatePathPrefix(value) {
+  const raw = String(value === undefined || value === null ? '' : value).trim();
+  return raw ? raw.replace(/\/+$/, '') : '';
+}
+
+function isBuiltinTemplateId(id) {
+  const key = String(id === undefined || id === null ? '' : id);
+  if (!key) return false;
+  return allPresets().builtin.some((preset) => preset && String(preset.id) === key);
+}
+
+function setTemplateStatus(text, tone = '') {
+  const el = $('template-status');
+  if (!el) return;
+  el.textContent = text || '';
+  if (el.classList && typeof el.classList.remove === 'function') {
+    el.classList.remove('error', 'ok', 'warn');
+    if (tone) el.classList.add(tone);
+  }
+}
+
+function templateMetaHtml(tpl) {
+  const t = tpl && typeof tpl === 'object' ? tpl : {};
+  const parts = [];
+  if (t.group) parts.push(`分组：${escapeHtml(t.group)}`);
+  parts.push(`反代：${t.luckyEnabled !== false ? '开' : '关'}`);
+  parts.push(`加速：${t.esaEnabled === true ? '开' : '关'}`);
+  parts.push(`网页认证：${t.webAuth === true ? '开' : '关'}`);
+  if (t.pathPrefix) parts.push(`路径前缀：${escapeHtml(t.pathPrefix)}`);
+  if (t.targetHint) parts.push(`目标提示：${escapeHtml(t.targetHint)}`);
+  if (t.customDomain) parts.push(`自定义域名：${escapeHtml(t.customDomain)}`);
+  return `<div class="template-item-meta">${parts.map((part) => `<span class="template-meta-item">${part}</span>`).join('')}</div>`;
+}
+
+function renderBuiltinTemplateItem(tpl) {
+  const t = tpl && typeof tpl === 'object' ? tpl : {};
+  const id = t.id === undefined || t.id === null ? '' : String(t.id);
+  const name = t.name ? String(t.name) : id;
+  return `
+    <div class="template-item builtin read-only" data-template-id="${escapeHtml(id)}" data-builtin="1">
+      <div class="template-item-head">
+        <strong class="template-item-name">${escapeHtml(name)}</strong>
+        <span class="template-item-badge">内置预设 · 只读</span>
+      </div>
+      ${templateMetaHtml(t)}
+      <div class="template-item-actions">
+        <span class="template-readonly-hint"><i data-lucide="lock"></i>只读</span>
+      </div>
+    </div>`;
+}
+
+function renderCustomTemplateItem(tpl) {
+  const t = tpl && typeof tpl === 'object' ? tpl : {};
+  const id = t.id === undefined || t.id === null ? '' : String(t.id);
+  const name = t.name ? String(t.name) : id;
+  return `
+    <div class="template-item custom" data-template-id="${escapeHtml(id)}">
+      <div class="template-item-head">
+        <strong class="template-item-name">${escapeHtml(name)}</strong>
+        <span class="badge muted">自定义模板</span>
+      </div>
+      ${templateMetaHtml(t)}
+      <div class="template-item-actions">
+        <button type="button" class="btn btn-ghost btn-sm" data-template-edit="${escapeHtml(id)}">
+          <i data-lucide="pencil"></i><span>编辑</span>
+        </button>
+        <button type="button" class="btn btn-danger btn-sm" data-template-delete="${escapeHtml(id)}">
+          <i data-lucide="trash-2"></i><span>删除</span>
+        </button>
+      </div>
+    </div>`;
+}
+
+export function renderTemplatesModal() {
+  const listEl = $('templates-list');
+  if (!listEl) return false;
+  const { builtin, custom } = allPresets();
+  const builtinHtml = builtin.length
+    ? builtin.map(renderBuiltinTemplateItem).join('')
+    : '<div class="empty-state templates-empty"><span>暂无内置预设。</span></div>';
+  const customHtml = custom.length
+    ? custom.map(renderCustomTemplateItem).join('')
+    : '<div class="empty-state templates-empty"><span>暂无自定义模板，点击「新建自定义模板」创建。</span></div>';
+  listEl.innerHTML = `
+    <section class="templates-section" data-template-section="builtin">
+      <h4 class="templates-section-title">
+        <span><i data-lucide="lock"></i>内置预设</span>
+        <span class="templates-section-hint">只读 · 不可编辑 / 删除</span>
+      </h4>
+      <div class="templates-items">${builtinHtml}</div>
+    </section>
+    <section class="templates-section" data-template-section="custom">
+      <h4 class="templates-section-title">
+        <span><i data-lucide="bookmark"></i>自定义模板</span>
+        <span class="templates-section-hint">${custom.length} 个</span>
+      </h4>
+      <div class="templates-items">${customHtml}</div>
+    </section>`;
+  refreshIcons();
+  return true;
+}
+
+export function openTemplatesModal() {
+  const modal = $('templates-modal');
+  if (!modal) return false;
+  if (modal.classList && typeof modal.classList.remove === 'function') modal.classList.remove('hidden');
+  modal.hidden = false;
+  const editor = $('template-editor');
+  if (editor) editor.hidden = true;
+  const importBox = $('template-import-box');
+  if (importBox) importBox.hidden = true;
+  setTemplateStatus('');
+  renderTemplatesModal();
+  refreshIcons();
+  return true;
+}
+
+export function closeTemplatesModal() {
+  const modal = $('templates-modal');
+  if (!modal) return false;
+  if (modal.classList && typeof modal.classList.add === 'function') modal.classList.add('hidden');
+  modal.hidden = true;
+  return true;
+}
+
+export function openTemplateEditor(template = null) {
+  if (template && template.id && isBuiltinTemplateId(template.id)) {
+    const message = '内置预设为只读，不能编辑';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'warn');
+    return false;
+  }
+  const editor = $('template-editor');
+  if (!editor) return false;
+  const isEdit = Boolean(template && template.id);
+  templateEditingId = isEdit ? String(template.id) : '';
+  editor.hidden = false;
+  const titleEl = $('template-editor-title');
+  if (titleEl) titleEl.textContent = isEdit ? '编辑自定义模板' : '新建自定义模板';
+  const idInput = $('template-editing-id');
+  if (idInput) idInput.value = templateEditingId;
+  const nameEl = $('template-name');
+  if (nameEl) nameEl.value = template && template.name ? String(template.name) : '';
+  const groupEl = $('template-group');
+  if (groupEl) groupEl.value = template && template.group ? String(template.group) : '';
+  const luckyEl = $('template-lucky-enabled');
+  if (luckyEl) luckyEl.checked = template ? template.luckyEnabled !== false : true;
+  const esaEl = $('template-esa-enabled');
+  if (esaEl) esaEl.checked = template ? template.esaEnabled === true : true;
+  const authEl = $('template-web-auth');
+  if (authEl) authEl.checked = template ? template.webAuth === true : false;
+  const pathEl = $('template-path-prefix');
+  if (pathEl) pathEl.value = template && template.pathPrefix ? String(template.pathPrefix) : '';
+  const hintEl = $('template-target-hint');
+  if (hintEl) hintEl.value = template && template.targetHint ? String(template.targetHint) : '';
+  const domainEl = $('template-custom-domain');
+  if (domainEl) domainEl.value = template && template.customDomain ? String(template.customDomain) : '';
+  setTemplateStatus('');
+  return true;
+}
+
+export function editTemplateById(id) {
+  const key = String(id === undefined || id === null ? '' : id);
+  if (!key) return false;
+  if (isBuiltinTemplateId(key)) {
+    const message = '内置预设为只读，不能编辑';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'warn');
+    return false;
+  }
+  const template = allPresets().custom.find((item) => item && String(item.id) === key);
+  if (!template) {
+    const message = '找不到要编辑的模板';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'err');
+    return false;
+  }
+  return openTemplateEditor(template);
+}
+
+export function collectTemplateEditor() {
+  const targetHintRaw = ($('template-target-hint')?.value || '').trim();
+  return {
+    name: ($('template-name')?.value || '').trim(),
+    group: ($('template-group')?.value || '').trim(),
+    luckyEnabled: $('template-lucky-enabled')?.checked === true,
+    esaEnabled: $('template-esa-enabled')?.checked === true,
+    webAuth: $('template-web-auth')?.checked === true,
+    pathPrefix: normalizeTemplatePathPrefix($('template-path-prefix')?.value),
+    targetHint: targetHintRaw,
+    customDomain: normalizeTemplateDomain($('template-custom-domain')?.value),
+  };
+}
+
+export function validateTemplatePayload(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const name = String(p.name || '').trim();
+  if (!name) return '模板名称不能为空';
+  if (name.length > 60) return '模板名称不能超过 60 个字符';
+  if (p.targetHint && String(p.targetHint).length > 120) return '目标地址提示不能超过 120 个字符';
+  const prefix = normalizeTemplatePathPrefix(p.pathPrefix);
+  if (prefix && !TEMPLATE_PATH_PREFIX_RE.test(prefix)) {
+    return `路径前缀格式错误：${prefix}（需以 / 开头，仅允许字母、数字、. _ ~ -）`;
+  }
+  const domain = normalizeTemplateDomain(p.customDomain);
+  const domainError = validateTemplateDomain(domain);
+  if (domainError) return domainError;
+  return '';
+}
+
+function applyTemplateMutationState(data, { mode = 'append', id = '', template = null } = {}) {
+  const current = allPresets();
+  const key = String(id || (template && template.id) || '');
+  let custom;
+  if (data && Array.isArray(data.custom)) {
+    custom = data.custom.slice();
+  } else if (data && Array.isArray(data.templates)) {
+    custom = data.templates.slice();
+  } else {
+    custom = current.custom.slice();
+    const idx = key ? custom.findIndex((item) => item && String(item.id) === key) : -1;
+    if (mode === 'delete') {
+      if (key) custom = custom.filter((item) => !item || String(item.id) !== key);
+    } else if (mode === 'replace') {
+      if (idx >= 0) custom[idx] = template;
+      else if (template && template.id) custom.push(template);
+    } else if (template && template.id) {
+      custom.push(template);
+    }
+  }
+  state.presets = {
+    ...(state.presets && typeof state.presets === 'object' ? state.presets : {}),
+    builtin: data && Array.isArray(data.builtin) ? data.builtin : current.builtin,
+    custom,
+  };
+}
+
+export async function saveTemplateEditor() {
+  const saveBtn = $('template-save');
+  const payload = collectTemplateEditor();
+  const validation = validateTemplatePayload(payload);
+  if (validation) {
+    setTemplateStatus(validation, 'error');
+    showToast(validation, 'err');
+    return null;
+  }
+  const idInput = $('template-editing-id');
+  const editingId = templateEditingId || (idInput && idInput.value ? String(idInput.value).trim() : '');
+  if (editingId && isBuiltinTemplateId(editingId)) {
+    const message = '内置预设为只读，不能编辑';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'warn');
+    return null;
+  }
+  if (saveBtn) saveBtn.disabled = true;
+  setTemplateStatus('正在保存模板…', '');
+  try {
+    const data = editingId ? await api.updateTemplate(editingId, payload) : await api.saveTemplate(payload);
+    const template =
+      data && data.template && typeof data.template === 'object'
+        ? data.template
+        : { id: editingId, ...payload };
+    applyTemplateMutationState(data, {
+      mode: editingId ? 'replace' : 'append',
+      id: editingId || template.id,
+      template,
+    });
+    const savedId = template.id ? String(template.id) : editingId;
+    templateEditingId = savedId;
+    if (idInput) idInput.value = savedId;
+    const titleEl = $('template-editor-title');
+    if (titleEl && savedId) titleEl.textContent = '编辑自定义模板';
+    renderPresetOptions();
+    const select = $('app-preset-select');
+    if (select && savedId) select.value = savedId;
+    renderTemplatesModal();
+    const displayName = template.name || payload.name;
+    setTemplateStatus(`模板「${displayName}」已保存`, 'ok');
+    appendLog('应用模板', 'ok', `已保存模板「${displayName}」`);
+    showToast(`模板「${displayName}」已保存`, 'ok');
+    return template;
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    setTemplateStatus(`保存失败：${message}`, 'error');
+    appendLog('应用模板', 'error', `保存模板失败：${message}`);
+    showToast(`保存模板失败：${message}`, 'err');
+    return null;
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+export async function deleteTemplateById(id) {
+  const key = String(id === undefined || id === null ? '' : id);
+  if (!key) return null;
+  if (isBuiltinTemplateId(key)) {
+    const message = '内置预设为只读，不能删除';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'warn');
+    return null;
+  }
+  const template = allPresets().custom.find((item) => item && String(item.id) === key);
+  if (!template) {
+    const message = '找不到要删除的模板';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'err');
+    return null;
+  }
+  const displayName = template.name || key;
+  const confirmed = await confirmDialog({
+    title: '删除自定义模板',
+    message: `确认删除自定义模板「${displayName}」？此操作不可撤销。`,
+    okLabel: '删除',
+    danger: true,
+  });
+  if (confirmed !== true) return null;
+  try {
+    const data = await api.deleteTemplate(key);
+    applyTemplateMutationState(data, { mode: 'delete', id: key });
+    renderPresetOptions();
+    renderTemplatesModal();
+    if (templateEditingId === key) {
+      templateEditingId = '';
+      const idInput = $('template-editing-id');
+      if (idInput) idInput.value = '';
+      const editor = $('template-editor');
+      if (editor) editor.hidden = true;
+    }
+    setTemplateStatus(`模板「${displayName}」已删除`, 'ok');
+    appendLog('应用模板', 'ok', `已删除模板「${displayName}」`);
+    showToast(`模板「${displayName}」已删除`, 'ok');
+    return data || { ok: true };
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    setTemplateStatus(`删除失败：${message}`, 'error');
+    appendLog('应用模板', 'error', `删除模板失败：${message}`);
+    showToast(`删除模板失败：${message}`, 'err');
+    return null;
+  }
+}
+
+function sanitizeTemplateForExport(tpl) {
+  const t = tpl && typeof tpl === 'object' ? tpl : {};
+  return {
+    name: String(t.name || ''),
+    group: String(t.group || ''),
+    luckyEnabled: t.luckyEnabled !== false,
+    esaEnabled: t.esaEnabled === true,
+    webAuth: t.webAuth === true,
+    pathPrefix: normalizeTemplatePathPrefix(t.pathPrefix),
+    targetHint: String(t.targetHint || ''),
+    customDomain: normalizeTemplateDomain(t.customDomain),
+  };
+}
+
+export function buildTemplatesExport() {
+  const { custom } = allPresets();
+  return {
+    schema: 'edgelink-templates/v1',
+    templates: custom.filter((item) => item && typeof item === 'object').map(sanitizeTemplateForExport),
+  };
+}
+
+export function exportTemplatesJson() {
+  const payload = buildTemplatesExport();
+  try {
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'edgelink-templates.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    appendLog('应用模板', 'ok', `已导出 ${payload.templates.length} 个自定义模板`);
+    showToast(`已导出 ${payload.templates.length} 个模板`, 'ok');
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    appendLog('应用模板', 'error', `导出模板失败：${message}`);
+    showToast(`导出模板失败：${message}`, 'err');
+  }
+  return payload;
+}
+
+export function parseTemplatesImportJson(text) {
+  const raw = String(text === undefined || text === null ? '' : text).trim();
+  if (!raw) throw new Error('模板 JSON 为空');
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`模板 JSON 解析失败：${error && error.message ? error.message : String(error)}`);
+  }
+  let list = null;
+  if (Array.isArray(parsed)) list = parsed;
+  else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.templates)) list = parsed.templates;
+  else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.custom)) list = parsed.custom;
+  else if (parsed && typeof parsed === 'object' && typeof parsed.name === 'string') list = [parsed];
+  if (!list) throw new Error('不支持的模板导入格式（应为模板数组或 { templates: [...] }）');
+  return list.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error('模板条目必须是 JSON 对象');
+    }
+    return {
+      name: String(item.name === undefined || item.name === null ? '' : item.name).trim(),
+      group: String(item.group === undefined || item.group === null ? '' : item.group).trim(),
+      luckyEnabled: item.luckyEnabled === undefined ? true : item.luckyEnabled === true,
+      esaEnabled: item.esaEnabled === true,
+      webAuth: item.webAuth === true,
+      pathPrefix: normalizeTemplatePathPrefix(item.pathPrefix),
+      targetHint: String(item.targetHint === undefined || item.targetHint === null ? '' : item.targetHint).trim(),
+      customDomain: normalizeTemplateDomain(item.customDomain),
+    };
+  });
+}
+
+export async function importTemplatesFromText(text) {
+  let templates;
+  try {
+    templates = parseTemplatesImportJson(text);
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    setTemplateStatus(`导入失败：${message}`, 'error');
+    showToast(`导入失败：${message}`, 'err');
+    return { imported: 0, failed: [message], templates: [] };
+  }
+  if (templates.length === 0) {
+    const message = '没有可导入的模板';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'warn');
+    return { imported: 0, failed: [message], templates: [] };
+  }
+  let imported = 0;
+  const failed = [];
+  const saved = [];
+  setTemplateStatus('正在导入模板…', '');
+  for (const payload of templates) {
+    const validation = validateTemplatePayload(payload);
+    if (validation) {
+      failed.push(`${payload.name || '未命名模板'}：${validation}`);
+      continue;
+    }
+    try {
+      const data = await api.saveTemplate(payload);
+      const template =
+        data && data.template && typeof data.template === 'object' ? data.template : { ...payload };
+      saved.push(template);
+      applyTemplateMutationState(data, { mode: 'append', id: template.id, template });
+      imported += 1;
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      failed.push(`${payload.name || '未命名模板'}：${message}`);
+    }
+  }
+  renderPresetOptions();
+  renderTemplatesModal();
+  if (imported > 0) {
+    const select = $('app-preset-select');
+    const lastSaved = saved[saved.length - 1];
+    if (select && lastSaved && lastSaved.id) select.value = String(lastSaved.id);
+    const summary = failed.length
+      ? `已导入 ${imported} 个模板，${failed.length} 个失败`
+      : `已导入 ${imported} 个模板`;
+    setTemplateStatus(summary, failed.length ? 'warn' : 'ok');
+    appendLog('应用模板', 'ok', summary);
+    showToast(summary, failed.length ? 'warn' : 'ok');
+  } else {
+    const message = failed.length ? `导入失败：${failed.join('；')}` : '导入失败';
+    setTemplateStatus(message, 'error');
+    showToast(message, 'err');
+  }
+  const importBox = $('template-import-box');
+  if (importBox) importBox.hidden = true;
+  const importText = $('template-import-text');
+  if (importText) importText.value = '';
+  return { imported, failed, templates: saved };
+}
+
+async function handleTemplatesImportFile(event) {
+  const file = event && event.target && event.target.files ? event.target.files[0] : null;
+  if (!file) return;
+  try {
+    const text = typeof file.text === 'function' ? await file.text() : '';
+    const textarea = $('template-import-text');
+    if (textarea) textarea.value = text;
+    const box = $('template-import-box');
+    if (box) box.hidden = false;
+    setTemplateStatus(`已读取文件 ${file.name || ''}，确认后点击「确认导入」`, '');
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    setTemplateStatus(`读取文件失败：${message}`, 'error');
+    showToast(`读取文件失败：${message}`, 'err');
+  }
+  if (event && event.target) event.target.value = '';
+}
+
+export function handleTemplatesListClick(event) {
+  const target = event && event.target;
+  if (!target || typeof target.closest !== 'function') return null;
+  const editBtn = target.closest('[data-template-edit]');
+  if (editBtn) {
+    const id = editBtn.dataset ? editBtn.dataset.templateEdit : null;
+    return editTemplateById(id);
+  }
+  const deleteBtn = target.closest('[data-template-delete]');
+  if (deleteBtn) {
+    const id = deleteBtn.dataset ? deleteBtn.dataset.templateDelete : null;
+    return deleteTemplateById(id);
+  }
+  return null;
+}
+
+export function initTemplatesModal() {
+  if (typeof document === 'undefined') return false;
+  if (templatesModalBound) return false;
+  templatesModalBound = true;
+  const bind = (id, type, handler) => {
+    const el = $(id);
+    if (el && typeof el.addEventListener === 'function') el.addEventListener(type, handler);
+  };
+  bind('app-manage-templates', 'click', () => openTemplatesModal());
+  bind('templates-close', 'click', () => closeTemplatesModal());
+  const modal = $('templates-modal');
+  if (modal && typeof modal.addEventListener === 'function') {
+    modal.addEventListener('click', (event) => {
+      const target = event && event.target;
+      if (!target) return;
+      if (target === modal || target.id === 'templates-modal') {
+        closeTemplatesModal();
+        return;
+      }
+      if (typeof target.closest === 'function' && target.closest('[data-close-templates]')) {
+        closeTemplatesModal();
+      }
+    });
+  }
+  bind('templates-list', 'click', (event) => handleTemplatesListClick(event));
+  bind('template-new', 'click', () => openTemplateEditor(null));
+  bind('template-cancel-edit', 'click', () => {
+    templateEditingId = '';
+    const idInput = $('template-editing-id');
+    if (idInput) idInput.value = '';
+    const editor = $('template-editor');
+    if (editor) editor.hidden = true;
+    setTemplateStatus('');
+  });
+  bind('template-save', 'click', () => saveTemplateEditor());
+  const form = $('template-editor');
+  if (form && typeof form.addEventListener === 'function') {
+    form.addEventListener('submit', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      return saveTemplateEditor();
+    });
+  }
+  bind('template-export', 'click', () => exportTemplatesJson());
+  bind('template-import-btn', 'click', () => {
+    const box = $('template-import-box');
+    if (box) box.hidden = false;
+    const textarea = $('template-import-text');
+    if (textarea && typeof textarea.focus === 'function') textarea.focus();
+  });
+  bind('template-import-file', 'change', (event) => handleTemplatesImportFile(event));
+  bind('template-import-confirm', 'click', () => {
+    const textarea = $('template-import-text');
+    return importTemplatesFromText(textarea ? textarea.value : '');
+  });
+  if (
+    typeof document.addEventListener === 'function' &&
+    document.__edgelinkTemplatesEscBound !== true
+  ) {
+    document.__edgelinkTemplatesEscBound = true;
+    document.addEventListener('keydown', (event) => {
+      if (!event || event.key !== 'Escape') return;
+      const modalEl = $('templates-modal');
+      if (!modalEl) return;
+      const open =
+        modalEl.hidden !== true &&
+        !(modalEl.classList && typeof modalEl.classList.contains === 'function' && modalEl.classList.contains('hidden'));
+      if (!open) return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      closeTemplatesModal();
+    });
+  }
+  return true;
+}
+
+// 重新探测单个应用（命令面板复用；实际探测逻辑仍走 api.appRecheck）
+export async function recheckApp(appId) {
+  const id = String(appId === undefined || appId === null ? '' : appId);
+  if (!id) return null;
+  const app = (state.config?.apps || []).find((item) => item && String(item.id) === id) || null;
+  const label = app ? app.name || app.prefix || id : id;
+  try {
+    const data = await api.appRecheck(id);
+    renderApps();
+    Promise.resolve(refreshSummary()).catch(() => {});
+    const message = data && (data.message || data.msg) ? String(data.message || data.msg) : '已重新探测';
+    appendLog('重新探测', 'ok', `${label}：${message}`);
+    showToast(`${label}：${message}`, 'ok');
+    return data;
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    appendLog('重新探测', 'error', `${label}：${message}`);
+    showToast(`重新探测失败：${message}`, 'err');
+    return null;
+  }
+}
+
+// G6：应用卡片键盘可达性（委托 keydown；卡片 role=button tabindex=0，Enter/Space 打开抽屉）
+export function handleAppCardKeydown(event, openFn = openAppDetailModal) {
+  if (!event || typeof event !== 'object') return false;
+  const key = event.key;
+  if (key !== 'Enter' && key !== ' ' && key !== 'Spacebar') return false;
+  const target = event.target;
+  if (!target || typeof target.closest !== 'function') return false;
+  if (typeof target.closest === 'function') {
+    const interactive = target.closest(
+      'button, input, a, select, textarea, [data-card-action], .app-card-select',
+    );
+    if (interactive) return false;
+  }
+  const card = target.closest('.app-card');
+  if (!card) return false;
+  const appId =
+    card.dataset && card.dataset.appId !== undefined && card.dataset.appId !== null
+      ? card.dataset.appId
+      : typeof card.getAttribute === 'function'
+        ? card.getAttribute('data-app-id')
+        : null;
+  if (!appId) return false;
+  if (typeof event.preventDefault === 'function') event.preventDefault();
+  if (typeof openFn === 'function') openFn(String(appId));
+  return true;
+}
+
+export function initAppCardKeyboard(openFn = openAppDetailModal) {
+  if (typeof document === 'undefined') return false;
+  const container = $('app-cards');
+  if (!container || typeof container.addEventListener !== 'function') return false;
+  if (container.__edgelinkCardKeyBound === true) return false;
+  container.__edgelinkCardKeyBound = true;
+  container.addEventListener('keydown', (event) => handleAppCardKeydown(event, openFn));
+  return true;
 }
 
 /* ---------- 单应用导出 / 导入 ---------- */
@@ -556,10 +1287,45 @@ export async function confirmImportApp() {
   }
 }
 
+// 编辑应用 PATCH 预览中的旧域名/旧记录清理项文案（纯文本，confirmDialog 以 textContent 渲染）
+function patchCleanupLines(plan) {
+  const lines = [];
+  if (!plan || typeof plan !== 'object') return lines;
+  const oldHost =
+    plan.oldHost ||
+    (typeof plan.willDeleteOldEsaDomain === 'string' ? plan.willDeleteOldEsaDomain : '');
+  if (plan.willDeleteOldCdn || plan.willDeleteOldEsaDomain) {
+    lines.push(oldHost ? `⚠️ 将删除旧 ESA 加速域名：${oldHost}` : '⚠️ 将删除旧 ESA 加速域名');
+  }
+  if (plan.willDeleteOldDdnsCname) lines.push('⚠️ 将删除旧 DDNS CNAME 记录');
+  if (plan.willDeleteOldDdnsAaaa) lines.push('⚠️ 将删除旧 DDNS AAAA 记录');
+  const targets = Array.isArray(plan.willDeleteOldDdnsTargets) ? plan.willDeleteOldDdnsTargets : [];
+  if (targets.length > 0) {
+    const text = targets
+      .map((t) => {
+        const sub = t?.sub || t?.subDomain || t?.name || '';
+        return `${sub}${t?.type ? ` (${t.type})` : ''}`.trim();
+      })
+      .filter(Boolean)
+      .join('、');
+    if (text) lines.push(`⚠️ 将清理旧 DDNS 记录：${text}`);
+  }
+  return lines;
+}
+
 export async function addOrUpdateApp(event) {
   event.preventDefault();
+  setPrefixFieldError('');
+  if (!state.config || !state.configLoaded) {
+    setSaveState('保存失败', false);
+    appendLog('保存配置', 'error', '配置尚未加载，请先重试加载配置');
+    showBanner('配置尚未加载，请先重试加载配置', 'err');
+    showToast('配置尚未加载，请先重试加载配置', 'err');
+    return;
+  }
   const name = $('app-name').value.trim();
-  const prefix = $('app-prefix').value.trim().toLowerCase().replace(/\.+$/, '');
+  const prefixRaw = $('app-prefix').value.trim();
+  const prefix = prefixRaw.toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');
   const target = $('app-target').value.trim();
   const group = $('app-group').value.trim();
   const luckyEnabled = $('app-lucky-enabled').checked;
@@ -568,12 +1334,25 @@ export async function addOrUpdateApp(event) {
   const customDomain = $('app-custom-domain').value.trim().toLowerCase().replace(/\.+$/, '');
   const pathPrefixRaw = $('app-path-prefix').value.trim();
   const pathPrefix = pathPrefixRaw.replace(/\/+$/, '');
-  if (!prefix || !target) {
+  const apps = state.config?.apps || [];
+  const editingIndex = state.editingId ? apps.findIndex((app) => app.id === state.editingId) : -1;
+  const prevApp = editingIndex >= 0 ? apps[editingIndex] : null;
+  const existingPrefix = prevApp
+    ? String(prevApp.prefix || '').trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '')
+    : '';
+  // 新增应用仍要求前缀或自定义域名；编辑 legacy/customDomain 应用允许空前缀（由 customDomain 接管）
+  if (!target || (!prevApp && !prefix && !customDomain)) {
     appendLog('添加应用', 'error', '域名前缀和内网服务不能为空', { 前缀: prefix || '(空)', 目标: target || '(空)' });
     return;
   }
-
-  const apps = state.config?.apps || [];
+  // 与后端一致的单级前缀校验：空值允许；编辑时前缀未变化跳过严格校验
+  if (prefix && (!prevApp || prefix !== existingPrefix) && !APP_PREFIX_RE.test(prefix)) {
+    const message = `域名前缀格式错误：${prefixRaw || prefix}（仅允许单级字母、数字与连字符）`;
+    setPrefixFieldError(message);
+    appendLog('更新应用', 'error', message, { 前缀: prefixRaw || prefix });
+    showToast(message, 'err');
+    return;
+  }
   // 统一用派生 nas 域名（无根域时退回 prefix/externalDomain）识别同一域名，表单与导入共用
   const root = getRootDomain(state.config);
   const domainKey = (app) => nasDomainFor(app, root) || app.prefix || app.externalDomain;
@@ -600,37 +1379,15 @@ export async function addOrUpdateApp(event) {
     appendLog('添加应用', 'error', `路径前缀格式错误：${pathPrefixRaw}`, { 路径前缀: pathPrefixRaw });
     return;
   }
+  // 编辑模式：先以磁盘旧值做 PATCH 预览 → 确认 → 真正 PATCH（后端清理旧 ESA/DDNS）→ 再保存其它设置
   if (state.editingId) {
     const index = apps.findIndex((app) => app.id === state.editingId);
-    if (index >= 0) {
-      const prev = apps[index];
-      apps[index] = {
-        ...prev,
-        name: name || prefix,
-        prefix,
-        target,
-        group,
-        luckyEnabled,
-        esaEnabled,
-        webAuth,
-        customDomain,
-        pathPrefix,
-      };
-      // 旧导入模型字段（externalDomain/originDomain/originHostHeader）优先于 prefix，
-      // 仅在前缀变化且未设置 customDomain 时清掉；customDomain 为空不主动清 legacy 字段
-      if ((prev.prefix || prev.externalDomain || '') !== prefix && !customDomain) {
-        delete apps[index].externalDomain;
-        delete apps[index].originDomain;
-        delete apps[index].originHostHeader;
-      }
-    }
-  } else {
-    if (apps.some((app) => domainKey(app) === domainKey({ prefix }))) {
-      appendLog('添加应用', 'error', `域名前缀 ${prefix} 已存在`, { 前缀: prefix });
+    if (index < 0) {
+      appendLog('更新应用', 'error', `找不到应用：${state.editingId}`, { 前缀: prefix });
       return;
     }
-    apps.push({
-      id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+    const prev = apps[index];
+    const previewBody = {
       name: name || prefix,
       prefix,
       target,
@@ -640,14 +1397,101 @@ export async function addOrUpdateApp(event) {
       webAuth,
       customDomain,
       pathPrefix,
-    });
+    };
+    const updatedApp = { ...prev, ...previewBody };
+    // legacy 字段（externalDomain/originDomain/originHostHeader）的迁移/清理由后端 PATCH
+    // 根据 prefix/customDomain 变更执行；前端展示以预览 plan.after、落盘以真实响应 real.config 为准
+    const targetId = state.editingId;
+    const snapshotConfig = state.config;
+    const snapshotApps = apps;
+    try {
+      const dry = await api.patchApp(targetId, previewBody, { preview: true });
+      const plan = dry.plan || {};
+      const cleanupLines = patchCleanupLines(plan);
+      const lines = [
+        `应用：${plan.after?.name || name || prefix}（${plan.after?.prefix || prefix}）`,
+        `目标：${plan.after?.target ?? target}`,
+        `Lucky 反代：${plan.after?.luckyEnabled !== false ? '开' : '关'}`,
+        `ESA 加速：${plan.after?.esaEnabled !== false ? '开' : '关'}`,
+        `网页认证：${plan.after?.webAuth === true ? '开' : '关'}`,
+        plan.after?.customDomain ? `自定义域名：${plan.after.customDomain}` : null,
+        plan.after?.pathPrefix ? `路径前缀：${plan.after.pathPrefix}` : null,
+        ...cleanupLines,
+      ].filter(Boolean).join('\n');
+      const needsConfirm = plan.willDeploy || cleanupLines.length > 0;
+      if (needsConfirm) {
+        // 确认框由 confirmDialog 以 textContent 渲染纯文本，此处保持原始文本
+        const confirmed = await confirmDialog({
+          title: '更新应用预览',
+          message: `以下变更将基于磁盘上的旧配置执行：\n\n${lines}\n\n确认执行？`,
+          okLabel: '更新',
+          danger: cleanupLines.length > 0,
+        });
+        if (!confirmed) {
+          appendLog('更新应用', 'warn', `用户取消更新：${prefix}`);
+          return;
+        }
+      }
+      const real = await api.patchApp(targetId, previewBody);
+      // PATCH 已按磁盘旧值完成清理与部署；同步内存中的 app 后再保存其它设置
+      if (real.config) {
+        state.config = real.config;
+      } else {
+        const savedApp = { ...updatedApp, ...(plan.after || {}), ...(real.app || {}) };
+        const nextApps = snapshotApps.slice();
+        nextApps[index] = savedApp;
+        state.config.apps = nextApps;
+      }
+      await saveConfig(false);
+      if (real.config) {
+        fillFormFromConfig(real.config);
+      }
+      (real.logs || []).forEach((l) => {
+        appendLog('同步应用', l.status === 'error' ? 'error' : 'ok', `${l.step}: ${l.detail}`);
+      });
+      appendLog('更新应用', 'ok', `${prefix} 已更新并同步到 Lucky`);
+      state.editingId = null;
+      $('app-form').reset();
+      clearAppFormHints();
+      $('add-app-submit-label').textContent = '添加';
+      return;
+    } catch (error) {
+      // 失败：回滚内存状态，保留用户输入与 editingId
+      state.config = snapshotConfig;
+      if (snapshotConfig && typeof snapshotConfig === 'object') {
+        snapshotConfig.apps = snapshotApps;
+        snapshotApps[index] = prev;
+      }
+      setSaveState('保存失败', false);
+      appendLog('更新应用', 'error', error.message, { 前缀: prefix });
+      showBanner(`更新应用失败：${error.message}`, 'err');
+      showToast(`更新应用失败：${error.message}`, 'err');
+      return;
+    }
   }
 
-  // 记录要同步到 Lucky 的应用 id（编辑模式用 editingId；新增模式用刚 push 的 app id）
-  const savedId = state.editingId || (apps[apps.length - 1]?.id);
-  state.editingId = null;
-  $('app-form').reset();
-  $('add-app-submit-label').textContent = '添加';
+  // 新增模式：先保存成功再 reset 表单，失败回滚内存并保留输入
+  if (apps.some((app) => domainKey(app) === domainKey({ prefix }))) {
+    appendLog('添加应用', 'error', `域名前缀 ${prefix} 已存在`, { 前缀: prefix });
+    return;
+  }
+  const newApp = {
+    id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+    name: name || prefix,
+    prefix,
+    target,
+    group,
+    luckyEnabled,
+    esaEnabled,
+    webAuth,
+    customDomain,
+    pathPrefix,
+  };
+  const snapshotConfig = state.config;
+  const snapshotApps = apps;
+  if (snapshotConfig && typeof snapshotConfig === 'object') {
+    snapshotConfig.apps = [...apps, newApp];
+  }
   try {
     await saveConfig(false);
     appendLog('保存配置', 'ok', `应用 ${prefix} 已保存`, {
@@ -657,11 +1501,22 @@ export async function addOrUpdateApp(event) {
       nas域名: nasDomainFor({ prefix }, state.config?.esa?.rootDomain),
     });
   } catch (error) {
+    state.config = snapshotConfig;
+    if (snapshotConfig && typeof snapshotConfig === 'object') {
+      snapshotConfig.apps = snapshotApps;
+    }
+    setSaveState('保存失败', false);
     appendLog('保存配置', 'error', error.message, { 前缀: prefix });
+    showBanner(`保存失败：${error.message}`, 'err');
+    showToast(`保存失败：${error.message}`, 'err');
     return;
   }
+  state.editingId = null;
+  $('app-form').reset();
+  clearAppFormHints();
+  $('add-app-submit-label').textContent = '添加';
   // 保存后预览是否需要同步到 Lucky
-  const targetId = state.editingIdAfterSave || savedId;
+  const targetId = state.editingIdAfterSave || newApp.id;
   if (!targetId) return;
   try {
     const previewBody = {
@@ -689,8 +1544,7 @@ export async function addOrUpdateApp(event) {
       `网页认证：${plan.after?.webAuth === true ? '开' : '关'}`,
       plan.after?.customDomain ? `自定义域名：${plan.after.customDomain}` : null,
       plan.after?.pathPrefix ? `路径前缀：${plan.after.pathPrefix}` : null,
-      plan.willDeleteOldCdn ? `⚠️ 将删除旧 ESA 加速域名` : null,
-      plan.willDeleteOldDdnsCname ? `⚠️ 将删除旧 DDNS CNAME` : null,
+      ...patchCleanupLines(plan),
     ].filter(Boolean).join('\n');
     // 确认框 message 由 confirmDialog 以 textContent 渲染纯文本，此处保持原始文本，不再做 HTML 转义
     if (!(await confirmDialog({
@@ -710,6 +1564,7 @@ export async function addOrUpdateApp(event) {
     appendLog('同步应用', 'ok', `${prefix} 已同步到 Lucky`);
   } catch (error) {
     appendLog('同步应用', 'error', error.message, { 前缀: prefix });
+    showToast(`同步应用失败：${error.message}`, 'err');
   }
 }
 
@@ -719,8 +1574,11 @@ export function editApp(id) {
     return;
   }
   state.editingId = id;
+  setPrefixFieldError('');
   $('app-name').value = app.name;
-  $('app-prefix').value = app.prefix || app.externalDomain || '';
+  // 单级前缀输入只回填 app.prefix；legacy externalDomain 不再自动迁移为 customDomain，
+  // 仅展示只读历史字段提示，迁移需用户显式填写自定义域名后保存（避免仅改名即触发后端清理 legacy 字段）
+  $('app-prefix').value = app.prefix || '';
   $('app-target').value = app.target;
   $('app-group').value = app.group || '';
   // 向后兼容旧 `enabled` 字段：新字段各自独立判断，仅老数据（无新字段）用 enabled 兜底
@@ -733,6 +1591,7 @@ export function editApp(id) {
   $('app-web-auth').checked = app.webAuth === true;
   $('app-custom-domain').value = app.customDomain || '';
   $('app-path-prefix').value = app.pathPrefix || '';
+  renderLegacyFieldHint(app);
   const pathGateOn = state.config?.features?.luckyLocationPath === true;
   const pathPrefixInput = $('app-path-prefix');
   pathPrefixInput.disabled = !pathGateOn;
@@ -790,6 +1649,7 @@ export async function deleteApp(id, { purge = false } = {}) {
   if (state.editingId === id) {
     state.editingId = null;
     $('app-form').reset();
+    clearAppFormHints();
     $('add-app-submit-label').textContent = '添加';
   }
   try {
@@ -828,6 +1688,218 @@ function setDeployLoading(loading) {
   refreshIcons();
 }
 
+// 当前自动回滚设置摘要（供部署预演清单/确认区展示）
+function deployAutoRollbackInfo() {
+  const deploy =
+    state.config && state.config.deploy && typeof state.config.deploy === 'object'
+      ? state.config.deploy
+      : {};
+  const enabled = deploy.autoRollback === true;
+  const raw = deploy.verifyTimeoutSec;
+  const timeout =
+    raw !== undefined && raw !== null && String(raw).trim() !== '' && Number.isFinite(Number(raw))
+      ? Number(raw)
+      : 60;
+  return { enabled, timeout };
+}
+
+function deployAutoRollbackText() {
+  const { enabled, timeout } = deployAutoRollbackInfo();
+  return enabled
+    ? `自动回滚：已开启（部署后验证超时 ${timeout} 秒）`
+    : `自动回滚：未开启（验证超时 ${timeout} 秒）`;
+}
+
+function deploySnapshotFile(data) {
+  return data && typeof data.snapshotFile === 'string' ? data.snapshotFile.trim() : '';
+}
+
+// 自动回滚结果摘要：突出“已自动回滚”与回滚备份/日志
+function rolledBackBannerMessage(data) {
+  const rollback =
+    data && data.rollback && typeof data.rollback === 'object' ? data.rollback : {};
+  const backup = rollback.backup ? String(rollback.backup) : '';
+  const rollbackLogs = Array.isArray(rollback.logs) ? rollback.logs : [];
+  const lastRollbackLog = rollbackLogs.length ? rollbackLogs[rollbackLogs.length - 1] : null;
+  const detail = lastRollbackLog && lastRollbackLog.detail ? String(lastRollbackLog.detail) : '';
+  return `部署失败，已自动回滚${backup ? `（回滚前备份：${backup}）` : ''}${detail ? `：${detail}` : ''}`;
+}
+
+function rollbackUiElements() {
+  return {
+    offer: $('deploy-rollback-offer'),
+    text: $('deploy-rollback-text'),
+    btn: $('deploy-rollback-btn'),
+    status: $('deploy-rollback-status'),
+  };
+}
+
+function resetDeployRollbackOffer() {
+  pendingRollbackSnapshot = '';
+  const { offer, text, btn, status } = rollbackUiElements();
+  if (offer) offer.hidden = true;
+  if (text) text.textContent = '';
+  if (status) {
+    status.textContent = '';
+    if (status.classList) status.classList.remove('ok', 'err');
+  }
+  if (btn) {
+    btn.disabled = false;
+    btn.innerHTML = '<i data-lucide="rotate-ccw"></i><span>回滚此次部署</span>';
+  }
+  refreshIcons();
+}
+
+function ensureRollbackBound() {
+  if (rollbackBound) return;
+  const btn = $('deploy-rollback-btn');
+  if (!btn || typeof btn.addEventListener !== 'function') return;
+  rollbackBound = true;
+  btn.addEventListener('click', () => handleRollbackClick());
+}
+
+function showDeployRollbackOffer(snapshotFile) {
+  const snapshot = String(snapshotFile || '').trim();
+  if (!snapshot) {
+    resetDeployRollbackOffer();
+    return;
+  }
+  ensureRollbackBound();
+  pendingRollbackSnapshot = snapshot;
+  const { offer, text, btn, status } = rollbackUiElements();
+  if (text) text.textContent = `已部署（部署前快照：${snapshot}），如需撤销可回滚此次部署。`;
+  if (status) {
+    status.textContent = '';
+    if (status.classList) status.classList.remove('ok', 'err');
+  }
+  if (offer) offer.hidden = false;
+  if (btn) {
+    btn.disabled = false;
+    btn.innerHTML = '<i data-lucide="rotate-ccw"></i><span>回滚此次部署</span>';
+  }
+  refreshIcons();
+}
+
+async function handleRollbackClick() {
+  if (rollbackInFlight) return null;
+  const snapshotFile = pendingRollbackSnapshot;
+  if (!snapshotFile) {
+    showToast('没有可回滚的部署快照', 'warn');
+    return null;
+  }
+  const { offer, text, btn, status } = rollbackUiElements();
+  const confirmed = await confirmDialog({
+    title: '回滚此次部署',
+    message: `确认回滚此次部署？将使用部署前快照 ${snapshotFile} 恢复配置，并重新同步 Lucky/ESA，当前部署结果将被撤销。`,
+    okLabel: '回滚此次部署',
+    danger: true,
+  });
+  if (confirmed !== true) return null;
+  rollbackInFlight = true;
+  let rollbackSucceeded = false;
+  const originalHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i data-lucide="loader-circle"></i><span>回滚中…</span>';
+  }
+  if (status) {
+    status.textContent = '正在回滚此次部署…';
+    if (status.classList) {
+      status.classList.remove('ok', 'err');
+    }
+  }
+  refreshIcons();
+  try {
+    const data = await api.rollbackDeploy(snapshotFile);
+    const backup = data && (data.backup || data.backupFile) ? String(data.backup || data.backupFile) : '';
+    const logs = data && Array.isArray(data.logs) ? data.logs : [];
+    const lastLog = logs.length ? logs[logs.length - 1] : null;
+    const detail = lastLog && lastLog.detail ? String(lastLog.detail) : '';
+    const message = `已回滚此次部署${backup ? `（回滚前备份：${backup}）` : ''}${detail ? `：${detail}` : ''}`;
+    rollbackSucceeded = true;
+    pendingRollbackSnapshot = '';
+    // 回滚已恢复磁盘配置：优先用响应中的 config 同步内存/表单/卡片，缺失时重新加载配置
+    let configSynced = false;
+    if (data && data.config && typeof data.config === 'object') {
+      try {
+        setConfig(data.config);
+        fillFormFromConfig(data.config);
+        configSynced = true;
+      } catch {
+        configSynced = false;
+      }
+    }
+    if (!configSynced) {
+      await loadConfig().catch(() => {});
+    }
+    renderApps();
+    if (status) {
+      status.textContent = message;
+      if (status.classList) {
+        status.classList.add('ok');
+        status.classList.remove('err');
+      }
+    }
+    if (text) text.textContent = `已回滚部署前快照：${snapshotFile}`;
+    appendLog('部署回滚', 'ok', message);
+    showBanner(message, 'ok', { persistent: true });
+    refreshSummary().catch(() => {});
+    return data;
+  } catch (error) {
+    // 500 可能表示「配置已恢复但重新同步失败」：重新加载配置，避免前端继续使用旧状态
+    await loadConfig().catch(() => {});
+    renderApps();
+    const detail = error && error.message ? error.message : String(error);
+    const message = `回滚失败：${detail}`;
+    if (status) {
+      status.textContent = message;
+      if (status.classList) {
+        status.classList.add('err');
+        status.classList.remove('ok');
+      }
+    }
+    appendLog('部署回滚', 'error', message);
+    showBanner(message, 'err');
+    return null;
+  } finally {
+    rollbackInFlight = false;
+    if (btn) {
+      if (rollbackSucceeded) {
+        btn.disabled = true;
+        btn.innerHTML = '<i data-lucide="rotate-ccw"></i><span>已回滚</span>';
+      } else {
+        btn.disabled = false;
+        btn.innerHTML = originalHtml;
+      }
+      refreshIcons();
+    }
+  }
+}
+
+// 部署/重新同步结果中的回滚与快照提示；返回是否已接管横幅
+function handleDeployRollbackOutcome(data, scopeText, normalBanner) {
+  if (data && data.rolledBack) {
+    resetDeployRollbackOffer();
+    const message = rolledBackBannerMessage(data);
+    appendLog('部署回滚', 'warn', message);
+    showBanner(message, 'err');
+    return true;
+  }
+  const snapshotFile = deploySnapshotFile(data);
+  if (snapshotFile) {
+    showDeployRollbackOffer(snapshotFile);
+    const logs = data && Array.isArray(data.logs) ? data.logs : [];
+    const lastLog = logs.length ? logs[logs.length - 1] : null;
+    const detail = lastLog && lastLog.detail ? String(lastLog.detail) : '同步完成';
+    const bannerType = data.status && data.status !== 'ok' ? 'err' : 'ok';
+    showBanner(`已部署：${detail}（部署前快照：${snapshotFile}）`, bannerType);
+    if (scopeText) appendLog('部署快照', 'ok', `部署前快照：${snapshotFile}`);
+    return true;
+  }
+  if (typeof normalBanner === 'function') normalBanner();
+  return false;
+}
+
 export async function deployApps(appId = null) {
   // 同步加锁：任何 await 之前先占位，防止重复点击/并发部署绕过预演确认
   if (deployInFlight) {
@@ -836,6 +1908,7 @@ export async function deployApps(appId = null) {
   }
   deployInFlight = true;
   setDeployLoading(true);
+  resetDeployRollbackOffer();
   let scopeText = appId ? `同步 ${appId}` : '一键部署全部';
   let ctxBase = {};
   try {
@@ -861,17 +1934,25 @@ export async function deployApps(appId = null) {
     const includesEsa = !parts || parts.includes('esa');
     if (includesEsa) {
       const blocked = [];
+      const rootDomain = getRootDomain(config);
       for (const a of targetApps) {
-        if (!a.prefix || a.esaEnabled === false) continue;
+        // 按实际前端主机集合判断（与后端 frontHostsOf 同口径），不再仅因缺少 prefix 跳过
+        const frontHosts = frontHostsFor(a, rootDomain);
+        if (a.esaEnabled === false || frontHosts.length === 0) continue;
+        const label = a.prefix || a.name || frontHosts[0];
+        // 优先传应用 id（同时只在单级前缀时附带 prefix 兼容旧后端）；
+        // 不把 legacy/customDomain 完整主机名当 prefix，避免后端拼出双重后缀
+        const precheckPrefix = a.prefix && !String(a.prefix).includes('.') ? String(a.prefix) : '';
+        if (!a.id && !precheckPrefix) continue;
         try {
-          const r = await api.appPrecheck(a.prefix);
+          const r = a.id ? await api.appPrecheck(precheckPrefix, a.id) : await api.appPrecheck(precheckPrefix);
           const pc = r.precheck;
           if (!pc.esaSsl.ok) {
-            blocked.push({ prefix: a.prefix, message: pc.esaSsl.message });
+            blocked.push({ prefix: label, message: pc.esaSsl.message });
           }
         } catch (error) {
           // 预检失败不阻断（可能 ESA 未配置），后端 /api/deploy 还会再查
-          appendLog('部署预检', 'warn', `应用 ${a.prefix} 预检失败：${error.message}`);
+          appendLog('部署预检', 'warn', `应用 ${label} 预检失败：${error.message}`);
         }
       }
       if (blocked.length > 0) {
@@ -916,11 +1997,20 @@ export async function deployApps(appId = null) {
         appendLog(scopeText, item.status === 'failed' ? 'error' : 'warn', `${item.appId}：${item.error || '部分步骤失败'}`);
       }
     }
-    const lastLog = data.logs[data.logs.length - 1];
+    const logs = Array.isArray(data.logs) ? data.logs : [];
+    const lastLog = logs.length ? logs[logs.length - 1] : null;
     const bannerType = data.status && data.status !== 'ok' ? 'err' : 'ok';
-    showBanner(lastLog ? lastLog.detail : '同步完成', bannerType);
+    const rolledBack = !!(data && data.rolledBack);
+    handleDeployRollbackOutcome(data, scopeText, () => {
+      resetDeployRollbackOffer();
+      showBanner(lastLog ? lastLog.detail : '同步完成', bannerType);
+    });
     const cost = ((new Date() - startedAt) / 1000).toFixed(1);
-    appendLog(scopeText, 'ok', `完成（耗时 ${cost}s，${data.logs.length} 步）`);
+    if (rolledBack) {
+      appendLog(scopeText, 'warn', `部署后验证未通过，已自动回滚（耗时 ${cost}s，${logs.length} 步）`);
+    } else {
+      appendLog(scopeText, 'ok', `完成（耗时 ${cost}s，${logs.length} 步）`);
+    }
   } catch (error) {
     appendLog(scopeText, 'error', error.message, ctxBase);
     showBanner(error.message, 'err');
@@ -946,11 +2036,12 @@ function planSummaryText(plan) {
   lines.push(`Lucky：+ 创建 ${(lucky.create || []).length} / ~ 更新 ${(lucky.update || []).length} / − 删除 ${(lucky.remove || []).length} / 冲突 ${(lucky.conflicts || []).length}`);
   lines.push(`ESA：+ 创建 ${(esa.domainsCreate || []).length} / 已存在 ${(esa.domainsExist || []).length}`);
   lines.push(`DDNS：+ 新增 ${(ddns.add || []).length} / ~ 更新 ${(ddns.update || []).length} / − 删除 ${(ddns.remove || []).length}`);
+  lines.push(deployAutoRollbackText());
   return lines.join('\n');
 }
 
 // 渲染部署预演清单：+ 创建 / ~ 更新 / − 删除、冲突项、warnings、blockingErrors
-function renderDeployPlanHtml(plan) {
+export function renderDeployPlanHtml(plan) {
   const lucky = plan.lucky || {};
   const esa = plan.esa || {};
   const ddns = plan.ddns || {};
@@ -1006,6 +2097,15 @@ function renderDeployPlanHtml(plan) {
     ddnsLines.push(planItemLine('−', '删除', `${item.type} ${item.domain}（孤儿记录，仅提示不自动删除）`, 'remove'));
   }
   sections.push(`<div class="deploy-plan-section"><strong>Lucky DDNS 记录</strong>${ddnsLines.length ? `<ul>${ddnsLines.join('')}</ul>` : '<p class="deploy-plan-empty">无变化</p>'}</div>`);
+
+  const autoInfo = deployAutoRollbackInfo();
+  sections.push(
+    `<div class="deploy-plan-section deploy-plan-auto-rollback"><strong>自动回滚</strong><span>${escapeHtml(
+      autoInfo.enabled
+        ? `已开启（部署后验证超时 ${autoInfo.timeout} 秒）`
+        : `未开启（验证超时 ${autoInfo.timeout} 秒）`,
+    )}</span></div>`,
+  );
 
   return sections.join('');
 }
@@ -1494,6 +2594,7 @@ export async function handleDiagnoseAction(fixAction, appId) {
         return false;
       }
       deployInFlight = true;
+      resetDeployRollbackOffer();
       let data;
       try {
         data = await api.deploy(gatherConfig(), id, null, opts);
@@ -1506,7 +2607,9 @@ export async function handleDiagnoseAction(fixAction, appId) {
       }
       setSaveState('已保存', true);
       appendLog('故障诊断', 'ok', `应用 ${appName} 已重新同步`);
-      showBanner('重新同步完成', 'ok');
+      handleDeployRollbackOutcome(data, '诊断修复', () => {
+        showBanner('重新同步完成', 'ok');
+      });
       refreshSummary();
       await runAppDiagnose(id);
       return true;
@@ -1680,6 +2783,7 @@ export async function batchDeploySelected() {
   }
   deployInFlight = true;
   setDeployLoading(true);
+  resetDeployRollbackOffer();
   const parts = currentParts();
   const scopeText = `批量同步 ${ids.length} 个应用`;
   try {
@@ -1722,7 +2826,19 @@ export async function batchDeploySelected() {
       `应用结果：成功 ${items.length - failedItems.length}，异常 ${failedItems.length}`,
     );
     const bannerType = data.status && data.status !== 'ok' ? 'err' : failedItems.length ? 'warn' : 'ok';
-    showBanner(data.message || (failedItems.length ? '批量同步部分失败' : '批量同步完成'), bannerType === 'warn' ? 'ok' : bannerType);
+    const tone = bannerType === 'warn' ? 'ok' : bannerType;
+    const baseMessage = data.message || (failedItems.length ? '批量同步部分失败' : '批量同步完成');
+    if (data && data.rolledBack) {
+      const message = rolledBackBannerMessage(data);
+      appendLog('部署回滚', 'warn', message);
+      showBanner(message, 'err');
+    } else if (deploySnapshotFile(data)) {
+      const snapshotFile = deploySnapshotFile(data);
+      showDeployRollbackOffer(snapshotFile);
+      showBanner(`已部署：${baseMessage}（部署前快照：${snapshotFile}）`, tone);
+    } else {
+      showBanner(baseMessage, tone);
+    }
     renderApps();
     refreshSummary().catch(() => {});
     return data;

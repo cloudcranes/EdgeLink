@@ -14,13 +14,14 @@ const {
 } = require('../lib/normalize');
 const { getEsaClient, esaListDomains, esaListCertificates } = require('../lib/esa');
 const { alidnsListRecords } = require('../lib/alidns');
-const { getLuckyDdnsTasks, readRecordDetail, parseSyncRecord } = require('../lib/ddns');
-const { enableEsaDomain } = require('../lib/deploy');
+const { getLuckyDdnsTasks, readRecordDetail, parseSyncRecord, ddnsRemarkForApp } = require('../lib/ddns');
+const { enableEsaDomain, withDeployLock } = require('../lib/deploy');
 const { getLuckyRules, findGatewayRule, managedProxyKey, luckyLogin, luckyRequest } = require('../lib/lucky');
 const { matchLuckyCert, daysLeftOf } = require('../lib/certs');
 const { probeUrl, cdnProbeUrl } = require('../lib/health');
 const { pushServerLog } = require('../lib/logs');
 const { asyncHandler } = require('../utils/http');
+const { assertTokenAppAccess } = require('../middleware/scopes');
 
 const DIAGNOSE_STEP_TIMEOUT_MS = 5000;
 
@@ -261,6 +262,20 @@ async function stepEsa(app, config) {
       fixAction: 'esa-enable',
     };
   }
+  // 所有启用 ESA 的应用：校验 ESA 回源 CNAME 指向回源域名 {prefix}.nas.{root}
+  // 空值同样判失败（修复动作 esa-enable），不再仅限 customDomain 应用
+  const expectedTarget = normalizeDomain(nasDomainOf(app, config));
+  const actualValue = normalizeDomain(record.value || '');
+  if (!actualValue || actualValue !== expectedTarget) {
+    return {
+      status: 'fail',
+      detail: actualValue
+        ? `ESA 加速域名 ${domain} 的 CNAME 指向 ${actualValue}（应指向 ${expectedTarget || '回源域名'}）`
+        : `ESA 加速域名 ${domain} 的回源 CNAME 为空（应指向 ${expectedTarget || '回源域名'}）`,
+      fixable: true,
+      fixAction: 'esa-enable',
+    };
+  }
   const cname = String(record.recordCname || '').trim();
   if (!cname) {
     return {
@@ -269,20 +284,6 @@ async function stepEsa(app, config) {
       fixable: true,
       fixAction: 'esa-enable',
     };
-  }
-  // 自定义域名应用：额外校验 ESA 回源 CNAME 指向回源域名 {prefix}.nas.{root}
-  const customRaw = String(app.customDomain || '').trim();
-  if (customRaw) {
-    const expectedTarget = normalizeDomain(nasDomainOf(app, config));
-    const actualValue = normalizeDomain(record.value || '');
-    if (expectedTarget && actualValue && actualValue !== expectedTarget) {
-      return {
-        status: 'fail',
-        detail: `ESA 加速域名 ${domain} 的 CNAME 指向 ${actualValue}（应指向 ${expectedTarget}）`,
-        fixable: true,
-        fixAction: 'esa-enable',
-      };
-    }
   }
   return {
     status: 'ok',
@@ -734,9 +735,10 @@ function register(app) {
   // 幂等：调 enableEsaDomain，自动跳过已存在记录、补 CNAME
   app.post(
     '/api/diagnostics/esa-cname/fix',
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res) => withDeployLock(async () => {
       const config = readConfig();
       const appId = String(req.body?.appId || '');
+      assertTokenAppAccess(req, appId);
       const app = (config.apps || []).find((a) => a.id === appId);
       if (!app) throw new Error('找不到应用');
       if (app.esaEnabled === false) throw new Error('该应用未启用 ESA 加速');
@@ -747,7 +749,7 @@ function register(app) {
       // ESA 加速域名的 CNAME 值应是回源域名 {prefix}.nas.{root}（与 deploy 一致），不是内网 URL
       const target = nasDomainOf(app, config);
       if (!domain || !target) throw new Error('缺少域名或回源目标');
-      const result = await enableEsaDomain(config, domain, target, '');
+      const result = await enableEsaDomain(config, domain, target, ddnsRemarkForApp(app));
       const ddnsManualSkip = !!(result.ddns && result.ddns.warning);
       const ddnsError =
         (result.ddns && result.ddns.error) || (result.nasAaaa && result.nasAaaa.error) || '';
@@ -781,7 +783,7 @@ function register(app) {
         fixed: !ddnsError && !ddnsManualSkip,
         manual: ddnsManualSkip,
       });
-    }),
+    })),
   );
 
   // GET /api/apps/:id/diagnose

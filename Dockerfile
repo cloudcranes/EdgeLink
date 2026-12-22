@@ -1,5 +1,6 @@
 # 多阶段构建：deps → runtime
-FROM node:22-alpine AS deps
+# deps 仅安装纯 JS 依赖，使用构建机平台可在 amd64 上交叉构建 arm64 镜像
+FROM --platform=$BUILDPLATFORM node:22-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev --no-audit --no-fund

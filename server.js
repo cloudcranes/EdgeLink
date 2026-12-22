@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
+const pkg = require('./package.json');
 const {
   default: EsaClient,
   ListSitesRequest,
@@ -150,6 +151,39 @@ const {
 
 
 const app = express();
+// 反向代理信任策略：默认关闭（不信任可伪造的 X-Forwarded-For），仅显式设置 EDGELINK_TRUST_PROXY=1 时启用
+const trustProxyFlag = String(process.env.EDGELINK_TRUST_PROXY || '').trim().toLowerCase();
+if (trustProxyFlag === '1' || trustProxyFlag === 'true' || trustProxyFlag === 'yes' || trustProxyFlag === 'on') {
+  app.set('trust proxy', true);
+}
+// A6：统一安全响应头，覆盖静态资源与 /api。
+// CSP 允许主题 theme.css 引用的 Google Fonts（style-src/font-src 放宽），脚本仍仅允许同源；
+// index.html 无内联脚本/内联事件处理，内联 style 属性由 style-src 'unsafe-inline' 允许。
+const SECURITY_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "img-src 'self' data:",
+  "font-src 'self' https://fonts.gstatic.com",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "object-src 'none'",
+  "base-uri 'none'",
+].join('; ');
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': SECURITY_CSP,
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+};
+app.use((req, res, next) => {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+  next();
+});
+// E7：轻量访问日志（响应 finish 时输出单行 JSON；测试环境默认静默）
+app.use(logs.createAccessLogMiddleware());
 // JSON 解析：全局 1MB；/api/backup/import 跳过全局解析，改在 apiAuth 之后按大上限解析，
 // 避免未认证请求触发大体积 JSON 解析（body-parser 会跳过已解析请求）。
 const { MAX_IMPORT_BODY_BYTES } = require('./lib/backup');
@@ -161,7 +195,6 @@ app.use((req, res, next) => {
   return jsonSmall(req, res, next);
 });
 app.use(express.static(path.join(__dirname, 'public')));
-app.use('/vendor', express.static(path.join(__dirname, 'node_modules/lucide/dist/umd')));
 
 // 安全：所有 /api 响应禁止缓存（避免凭据导出、配置与健康数据被浏览器/代理缓存）
 app.use('/api', (req, res, next) => {
@@ -205,6 +238,7 @@ require('./routes/lucky').register(app);
 require('./routes/ddns').register(app);
 require('./routes/esa').register(app);
 require('./routes/audit').register(app);
+require('./routes/audit-sink').register(app);
 require('./routes/deploy').register(app);
 require('./routes/apps').register(app);
 require('./routes/templates').register(app);
@@ -219,14 +253,53 @@ app.use(require('./utils/http').errorMiddleware);
 const port = Number(process.env.PORT) || 8787;
 const host = process.env.HOST || '0.0.0.0';
 if (require.main === module) {
-  app.listen(port, host, () => {
-    console.log(`Lucky ESA panel listening on http://${host}:${port}`);
+  const httpServer = app.listen(port, host, () => {
+    // E7：启动日志补充版本、仅配置路径与调度器状态（单行 JSON，不输出配置内容）
+    console.log(
+      JSON.stringify(
+        logs.buildStartupLog({
+          version: pkg.version,
+          configPath: CONFIG_PATH,
+          schedulerState: scheduler.getState(),
+          port,
+          host,
+        }),
+      ),
+    );
   });
   // 仅主进程启动后台定时巡检；测试 require('../server.js').app 时不启动定时器
   scheduler.start();
+  // E5：优雅退出——先等待调度器在途任务，再关闭 HTTP 服务与 SSE 连接；10s 兜底强制退出
+  const FORCE_EXIT_TIMEOUT_MS = 10000;
+  let shuttingDown = false;
   const shutdown = () => {
-    scheduler.stop();
-    process.exit(0);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer = setTimeout(() => {
+      console.error(`优雅退出超时（${FORCE_EXIT_TIMEOUT_MS}ms），强制退出`);
+      process.exit(1);
+    }, FORCE_EXIT_TIMEOUT_MS);
+    if (forceTimer && typeof forceTimer.unref === 'function') forceTimer.unref();
+    Promise.resolve()
+      .then(() => scheduler.stopAndWait(8000))
+      .then(
+        () =>
+          new Promise(() => {
+            logs.closeAllLogClients();
+            httpServer.close(() => {
+              clearTimeout(forceTimer);
+              process.exit(0);
+            });
+            if (typeof httpServer.closeIdleConnections === 'function') {
+              httpServer.closeIdleConnections();
+            }
+          }),
+      )
+      .catch((error) => {
+        clearTimeout(forceTimer);
+        console.error('优雅退出失败：', (error && error.message) || String(error));
+        process.exit(1);
+      });
   };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);

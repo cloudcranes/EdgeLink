@@ -516,7 +516,11 @@ test('未知值不输出：空数据输出空指标集；仅有 scheduler health
   const sampleLines = emptyProm.text
     .split('\n')
     .filter((line) => line && !line.startsWith('#'));
-  assert.deepEqual(sampleLines, [], '无任何样本时不应输出指标行');
+  assert.deepEqual(
+    sampleLines,
+    [`edgelink_build_info{version="${require('../package.json').version}"} 1`],
+    '无业务样本时仅输出构建信息样本行',
+  );
 
   // 仅有 scheduler health lastRunAt 时：仍输出 health_last_check_timestamp
   writeSchedulerState({ tasks: { health: { lastRunAt: '2026-06-02T00:00:00.000Z' } } });
@@ -695,13 +699,13 @@ test('采集失败：保留旧缓存并照常输出（不 500）；无旧缓存�
   }
 });
 
-// ======================== 4. 作用域与 read token ========================
+// ======================== 4. 作用域与 metrics token ========================
 
-test('作用域表：两条指标路由登记为 read；read token 可访问，无 token 401，/api/health 免鉴权', async () => {
-  assert.equal(scopesMod.resolveRequiredScope('GET', '/api/metrics'), 'read');
-  assert.equal(scopesMod.resolveRequiredScope('GET', '/api/metrics/prometheus'), 'read');
-  assert.equal(scopesMod.ROUTE_SCOPES['GET /api/metrics'], 'read');
-  assert.equal(scopesMod.ROUTE_SCOPES['GET /api/metrics/prometheus'], 'read');
+test('作用域表：两条指标路由登记为 metrics；read token 可访问，无 token 401，/api/health 免鉴权', async () => {
+  assert.equal(scopesMod.resolveRequiredScope('GET', '/api/metrics'), 'metrics');
+  assert.equal(scopesMod.resolveRequiredScope('GET', '/api/metrics/prometheus'), 'metrics');
+  assert.equal(scopesMod.ROUTE_SCOPES['GET /api/metrics'], 'metrics');
+  assert.equal(scopesMod.ROUTE_SCOPES['GET /api/metrics/prometheus'], 'metrics');
 
   const cfg = baseConfig();
   cfg.apps = [];

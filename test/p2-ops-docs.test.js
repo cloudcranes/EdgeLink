@@ -24,7 +24,7 @@ after(() => {
 test('Dockerfile：基础镜像升至 node:22-alpine，并以非 root node 运行', () => {
   const df = readRepoFile('Dockerfile');
 
-  const froms = df.match(/^FROM\s+\S+/gm) || [];
+  const froms = df.split('\n').filter((line) => /^FROM\s+/.test(line));
   assert.ok(froms.length >= 2, '应保留多阶段构建（deps + runtime）');
   for (const line of froms) {
     assert.match(line, /node:22-alpine/, `FROM 应使用受支持 LTS：${line}`);
@@ -96,7 +96,8 @@ test('README.md：环境要求、测试表述、CI 与 sessionStorage 语义更�
   const readme = readRepoFile('README.md');
 
   assert.doesNotMatch(readme, /Node\.js\s*18\+/);
-  assert.match(readme, /Node\.js\s*>=\s*20/);
+  assert.match(readme, /Node\.js\s*>=\s*22/);
+  assert.doesNotMatch(readme, /Node\.js\s*>=\s*20/);
   assert.match(readme, /node:22-alpine/);
 
   assert.doesNotMatch(readme, /90\s*个测试/);

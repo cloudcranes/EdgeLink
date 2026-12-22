@@ -1202,28 +1202,28 @@ test('[44] maintenance.js：快照恢复部分失败/500 提示失败并加载�
     };
     globalThis.clearTimeout = () => {};
     env.document.addEventListener('config-restored', (event) => restoredEvents.push(event.detail));
-    // 为 confirmDialog 提供真实弹窗节点（含 checkbox 勾选）
-    const modal = env.ensure('confirm-modal');
-    const okBtn = env.ensure('confirm-ok');
-    const cancelBtn = env.ensure('confirm-cancel');
-    const closeBtn = env.ensure('confirm-close');
-    modal._querySelector = (sel) => {
-      if (sel === '[data-confirm-ok]') return okBtn;
-      if (sel === '[data-confirm-cancel]') return cancelBtn;
-      if (sel === '[data-confirm-close]') return closeBtn;
-      return null;
-    };
     globalThis.fetch = async () => jsonResponse(200, { ok: true });
     const maintenance = await import(pathToFileURL(path.join(dir, 'maintenance.js')).href);
     const apiNs = await import(pathToFileURL(path.join(dir, 'api.js')).href);
     const { api } = apiNs;
     const originalRestore = api.restoreSnapshot;
-    const confirmChecked = (checked) => {
-      // confirmDialog 已同步创建 checkbox（type=checkbox）
-      const checkbox = env.created.find((el) => el.type === 'checkbox');
+    // 为差异预览模态提供交互驱动（F1：restoreSnapshot 先加载 diff，再弹共享差异模态）
+    const confirmChecked = async (checked) => {
+      for (let i = 0; i < 200; i += 1) {
+        if (
+          typeof env.ensure('diff-modal-ok').onclick === 'function' &&
+          env.created.some((el) => el.type === 'checkbox')
+        ) {
+          break;
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      const checkboxes = env.created.filter((el) => el.type === 'checkbox');
+      const checkbox = checkboxes[checkboxes.length - 1];
       assert.ok(checkbox, '应创建重新同步 checkbox');
+      assert.equal(typeof env.ensure('diff-modal-ok').onclick, 'function', '应打开差异预览模态');
       checkbox.checked = checked;
-      okBtn.onclick();
+      env.ensure('diff-modal-ok').onclick();
     };
     const bannerText = () => env.getElement('deploy-result').textContent;
     const logText = () => env.getElement('logs').children.map((c) => c.textContent).join('\n');
@@ -1243,7 +1243,7 @@ test('[44] maintenance.js：快照恢复部分失败/500 提示失败并加载�
         message: '已恢复快照 snapshot-x.json；已重新同步到 Lucky/ESA',
       });
       const p1 = maintenance.restoreSnapshot('snapshot-x.json');
-      confirmChecked(true);
+      await confirmChecked(true);
       await p1;
       await flush();
       assert.match(bannerText(), /部分失败|重新同步失败|异常/, 'partial 不得只展示成功横幅');
@@ -1269,7 +1269,7 @@ test('[44] maintenance.js：快照恢复部分失败/500 提示失败并加载�
         throw error;
       };
       const p2 = maintenance.restoreSnapshot('snapshot-x.json');
-      confirmChecked(true);
+      await confirmChecked(true);
       await p2;
       await flush();
       assert.match(bannerText(), /本地已恢复/, '500 应明确提示本地已恢复');

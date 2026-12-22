@@ -26,16 +26,86 @@ export function renderExistingRules() {
   }
 }
 
-// 站点根域：优先从已存在的 ESA 加速域名（X.cdn.{root}）反推，不依赖 config.esa.siteName（可能有脏值/占位符）
-function deriveSiteRoot() {
+// 站点根域：优先使用 config.esa.rootDomain（规范化小写），仅缺失时从已有 ESA 加速域名（X.cdn.{root}）反推
+export function deriveSiteRoot() {
+  const configured = normalizeHost(state.config?.esa?.rootDomain);
+  if (configured) {
+    return configured;
+  }
   const fromDomains = esaDomains.find((d) => d.name && d.name.includes('.cdn.'));
   if (fromDomains) {
-    const match = fromDomains.name.match(/\.cdn\.(.+)$/);
+    const match = fromDomains.name.match(/\.cdn\.(.+)$/i);
     if (match) {
-      return match[1];
+      return match[1].trim().replace(/\.+$/, '').toLowerCase();
     }
   }
-  return state.config?.esa.siteName || '';
+  return '';
+}
+
+const ESA_PREFIX_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const ESA_DOMAIN_RE = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+
+function normalizeHost(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^\.+/, '')
+    .replace(/\.+$/, '')
+    .toLowerCase();
+}
+
+// 仅 {单级prefix}.nas.{siteRoot} 规则自动推导 {prefix}.cdn.{siteRoot}；其余手写规则走手动弹窗
+export function deriveEsaTarget(domain, siteRoot) {
+  const root = normalizeHost(siteRoot);
+  const host = normalizeHost(domain);
+  if (!host) {
+    return { eligible: false, accelDomain: '', target: '', reason: '缺少规则域名' };
+  }
+  if (!root) {
+    return { eligible: false, accelDomain: '', target: host, reason: '未配置 ESA 站点根域' };
+  }
+  const suffix = `.nas.${root}`;
+  if (!host.endsWith(suffix)) {
+    return { eligible: false, accelDomain: '', target: host, reason: '手写域名不在 {prefix}.nas.{root} 模型内，需手动指定加速域名' };
+  }
+  const prefix = host.slice(0, -suffix.length);
+  if (!prefix || prefix.includes('.') || !ESA_PREFIX_RE.test(prefix)) {
+    return { eligible: false, accelDomain: '', target: host, reason: '非单级前缀（如通配或多级域名），需手动指定加速域名' };
+  }
+  return { eligible: true, accelDomain: `${prefix}.cdn.${root}`, target: host, reason: '' };
+}
+
+// 手动开通弹窗的基本校验：非空、非通配、加速域名属 root 下单级 .cdn 子域、目标为合法域名
+export function validateManualEsaInputs(accelInput, targetInput, siteRoot) {
+  const root = normalizeHost(siteRoot);
+  const accel = normalizeHost(accelInput);
+  const target = normalizeHost(targetInput);
+  if (!root) {
+    return { ok: false, error: '未配置 ESA 站点根域，无法校验加速域名' };
+  }
+  if (!accel) {
+    return { ok: false, error: '请填写加速域名' };
+  }
+  if (accel.includes('*')) {
+    return { ok: false, error: '加速域名不能包含通配符' };
+  }
+  if (!ESA_DOMAIN_RE.test(accel)) {
+    return { ok: false, error: '加速域名格式不正确' };
+  }
+  const suffix = `.cdn.${root}`;
+  if (!accel.endsWith(suffix)) {
+    return { ok: false, error: `加速域名必须是 ${root} 下的 .cdn 子域` };
+  }
+  const prefix = accel.slice(0, -suffix.length);
+  if (!prefix || prefix.includes('.') || !ESA_PREFIX_RE.test(prefix)) {
+    return { ok: false, error: '加速域名须为单级前缀子域（如 app.cdn.example.com）' };
+  }
+  if (!target) {
+    return { ok: false, error: '请填写回源目标域名' };
+  }
+  if (target.includes('*') || !ESA_DOMAIN_RE.test(target)) {
+    return { ok: false, error: '回源目标必须是合法域名（不支持通配符）' };
+  }
+  return { ok: true, accelDomain: `${prefix}${suffix}`, target };
 }
 
 function renderLuckyRules(container) {
@@ -62,9 +132,16 @@ function renderLuckyRules(container) {
         ${luckyRules
           .map((rule) => {
             const domain = rule.domains[0] || '';
-            const accelDomain = siteRoot ? `${domain.split('.')[0]}.cdn.${siteRoot}` : '';
+            const derived = deriveEsaTarget(domain, siteRoot);
+            const accelDomain = derived.eligible ? derived.accelDomain : '';
             const enabled =
-              !!accelDomain && (domainSet.has(accelDomain) || (domain && targetSet.has(domain)));
+              (!!accelDomain && domainSet.has(accelDomain)) || (!!domain && targetSet.has(domain));
+            const manual = !derived.eligible;
+            const title = enabled
+              ? `已开通 ${escapeHtml(accelDomain || domain)}`
+              : manual
+                ? '手写规则：需手动填写加速域名与回源目标'
+                : `开通 ESA：${escapeHtml(accelDomain)} -> ${escapeHtml(domain)}`;
             return `
           <tr data-existing-lucky-key="${escapeHtml(rule.key)}" class="app-row-clickable">
             <td data-label="状态"><span class="pill ${rule.enabled ? 'on' : 'off'}">${rule.enabled ? '启用' : '停用'}</span></td>
@@ -88,9 +165,9 @@ function renderLuckyRules(container) {
             </td>
             <td data-label="操作">
               <div class="existing-row-actions">
-                <button class="btn" type="button" data-existing-action="enable-esa" data-domain="${escapeHtml(domain)}" data-target="${escapeHtml(domain)}" data-accel="${escapeHtml(accelDomain)}" ${enabled || !accelDomain ? 'disabled' : ''} title="${enabled ? `已开通 ${escapeHtml(accelDomain)}` : accelDomain ? `开通 ESA：${escapeHtml(accelDomain)} -> ${escapeHtml(domain)}` : '未配置 ESA 站点'}">
+                <button class="btn" type="button" data-existing-action="enable-esa" data-key="${escapeHtml(rule.key)}" data-domain="${escapeHtml(domain)}" data-target="${escapeHtml(domain)}" data-accel="${escapeHtml(accelDomain)}" data-manual="${manual ? '1' : '0'}" ${enabled ? 'disabled' : ''} title="${title}">
                   <i data-lucide="${enabled ? 'check-circle' : 'globe'}"></i>
-                  <span>${enabled ? '已开通' : '开通'}</span>
+                  <span>${enabled ? '已开通' : manual ? '开通 ESA' : '开通'}</span>
                 </button>
               </div>
             </td>
@@ -285,6 +362,77 @@ export async function enableEsaForRule(accelDomain, target) {
   } catch (error) {
     appendLog('开通 ESA', 'error', error.message);
   }
+}
+
+// 行内/抽屉统一入口：合格规则自动推导后直接开通；手写规则打开弹窗显式填写加速域名与回源目标
+export function requestEnableEsaForRule(ruleKey, fallbackDomain = '') {
+  const rule = findLuckyRuleByKey(ruleKey);
+  const domain = (rule && Array.isArray(rule.domains) && rule.domains[0]) || fallbackDomain || '';
+  const derived = deriveEsaTarget(domain, deriveSiteRoot());
+  if (derived.eligible) {
+    return enableEsaForRule(derived.accelDomain, derived.target);
+  }
+  openEsaEnableModal(domain);
+  return null;
+}
+
+export function openEsaEnableModal(domain = '') {
+  const modal = el('esa-enable-modal');
+  if (!modal) {
+    appendLog('开通 ESA', 'error', '找不到 esa-enable-modal 容器（index.html 缺失）');
+    return;
+  }
+  const root = deriveSiteRoot();
+  const tip = el('esa-enable-tip');
+  if (tip) {
+    tip.textContent = root
+      ? `手写规则无法自动推导加速域名；请显式填写 ${root} 下的单级 .cdn 子域（不能是通配符），并确认回源目标。`
+      : '未配置 ESA 站点根域，请先在「设置 → 阿里云 ESA」填写站点根域。';
+  }
+  const accelInput = el('esa-enable-accel');
+  const targetInput = el('esa-enable-target');
+  const errorEl = el('esa-enable-error');
+  if (accelInput) {
+    accelInput.value = '';
+    accelInput.placeholder = root ? `app.cdn.${root}` : 'app.cdn.example.com';
+  }
+  if (targetInput) {
+    targetInput.value = domain || '';
+  }
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+  }
+  const closeBtn = el('esa-enable-close');
+  if (closeBtn) closeBtn.onclick = () => closeEsaEnableModal();
+  const cancelBtn = el('esa-enable-cancel');
+  if (cancelBtn) cancelBtn.onclick = () => closeEsaEnableModal();
+  const form = el('esa-enable-form');
+  if (form) {
+    form.onsubmit = async (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      const accel = normalizeHost(accelInput?.value || '');
+      const target = normalizeHost(targetInput?.value || '');
+      const check = validateManualEsaInputs(accel, target, deriveSiteRoot());
+      if (!check.ok) {
+        if (errorEl) {
+          errorEl.hidden = false;
+          errorEl.textContent = check.error;
+        }
+        showToast(check.error, 'err');
+        return;
+      }
+      closeEsaEnableModal();
+      await enableEsaForRule(accel, check.target);
+    };
+  }
+  modal.classList.remove('hidden');
+  refreshIcons();
+}
+
+export function closeEsaEnableModal() {
+  const modal = el('esa-enable-modal');
+  if (modal) modal.classList.add('hidden');
 }
 
 // 编辑单条 ESA 记录：弹窗编辑（用 index.html 已有 modal 容器，避免 dialog/prompt 兼容性）
@@ -500,15 +648,13 @@ export async function enableAllEsa() {
   }
   const domainSet = new Set(esaDomains.map((d) => d.name));
   const targetSet = new Set(esaDomains.map((d) => d.value));
-  // 仅匹配"符合面板域名模型"的 Lucky 子规则：{prefix}.nas.{siteRoot}
-  // 其它手写域名（如 *.nas 泛解析、pass.xxx 等）批量开通风险高，按行单独开通
+  // 仅匹配"符合面板域名模型"的 Lucky 子规则：{单级prefix}.nas.{siteRoot}（与行内共用 deriveEsaTarget）
+  // 其它手写域名（如 *.nas 泛解析、外部域名等）批量开通风险高，按行弹窗手动开通
   const pending = luckyRules.filter((rule) => {
     const domain = rule.domains[0] || '';
-    if (!domain || !domain.endsWith('.nas.' + siteRoot)) return false;
-    const prefix = domain.slice(0, -(('.nas.' + siteRoot).length));
-    if (!prefix || prefix.includes('.')) return false;
-    const accelDomain = `${prefix}.cdn.${siteRoot}`;
-    return !domainSet.has(accelDomain) && !targetSet.has(domain);
+    const derived = deriveEsaTarget(domain, siteRoot);
+    if (!derived.eligible) return false;
+    return !domainSet.has(derived.accelDomain) && !targetSet.has(domain);
   });
   if (pending.length === 0) {
     appendLog('开通 ESA', 'ok', '没有待开通的规则');
@@ -522,7 +668,9 @@ export async function enableAllEsa() {
   let okCount = 0;
   for (const rule of pending) {
     const domain = rule.domains[0];
-    const accelDomain = `${domain.split('.')[0]}.cdn.${siteRoot}`;
+    const derived = deriveEsaTarget(domain, siteRoot);
+    if (!derived.eligible) continue;
+    const accelDomain = derived.accelDomain;
     try {
       const data = await api.enableDomain(accelDomain, domain);
       appendLog('开通 ESA', 'ok', data.message);
@@ -555,8 +703,12 @@ export function openExistingLuckyModal(key) {
   if (!rule) return;
   const siteRoot = deriveSiteRoot();
   const domain = rule.domains[0] || '';
-  const accelDomain = siteRoot ? `${domain.split('.')[0]}.cdn.${siteRoot}` : '';
-  const enabled = !!accelDomain && (new Set(esaDomains.map((d) => d.name)).has(accelDomain) || (domain && new Set(esaDomains.map((d) => d.value)).has(domain)));
+  const derived = deriveEsaTarget(domain, siteRoot);
+  const accelDomain = derived.eligible ? derived.accelDomain : '';
+  const manual = !derived.eligible;
+  const enabled =
+    (!!accelDomain && new Set(esaDomains.map((d) => d.name)).has(accelDomain)) ||
+    (!!domain && new Set(esaDomains.map((d) => d.value)).has(domain));
   const target = (rule.locations[0] || '').replace(/^https?:\/\//, '');
   el('drawer-title-text').textContent = rule.name || domain || 'Lucky 子规则详情';
   const titleIcon = document.querySelector('#drawer-title svg');
@@ -568,7 +720,7 @@ export function openExistingLuckyModal(key) {
       <dt>回源目标</dt><dd class="mono">${escapeHtml(target || '—')}</dd>
       <dt>备注</dt><dd>${escapeHtml(rule.name || '—')}</dd>
       <dt>端口</dt><dd class="mono">${escapeHtml(rule.listenPort || '—')}</dd>
-      <dt>加速域名</dt><dd class="mono">${escapeHtml(accelDomain || '—')}${enabled ? ' <span class="pill on">已开通</span>' : ''}</dd>
+      <dt>加速域名</dt><dd class="mono">${escapeHtml(accelDomain || '—')}${enabled ? ' <span class="pill on">已开通</span>' : manual ? ' <span class="pill off">手写规则</span>' : ''}</dd>
       <dt>面板管理</dt><dd>${rule.managed ? '<span class="pill on">是</span>' : '<span class="pill off">否（手动）</span>'}</dd>
     </dl>
   `;
@@ -582,8 +734,8 @@ export function openExistingLuckyModal(key) {
     <button type="button" class="btn" data-existing-detail-action="import" data-key="${escapeHtml(rule.key)}" ${rule.managed ? 'disabled' : ''} title="${rule.managed ? '已由面板管理，无需导入' : '导入为面板应用'}">
       <i data-lucide="${rule.managed ? 'check' : 'download'}"></i><span>${rule.managed ? '已由面板管理' : '导入为面板应用'}</span>
     </button>
-    <button type="button" class="btn ${enabled ? 'btn-done' : 'btn-secondary'}" data-existing-detail-action="enable-esa" data-domain="${escapeHtml(domain)}" data-target="${escapeHtml(domain)}" data-accel="${escapeHtml(accelDomain)}" ${enabled || !accelDomain ? 'disabled' : ''} title="${enabled ? `已开通 ${escapeHtml(accelDomain)}` : accelDomain ? `开通 ESA：${escapeHtml(accelDomain)} -> ${escapeHtml(domain)}` : '未配置 ESA 站点'}">
-      <i data-lucide="${enabled ? 'check-circle' : 'globe'}"></i><span>${enabled ? '已开通 ESA' : '开通 ESA'}</span>
+    <button type="button" class="btn ${enabled ? 'btn-done' : 'btn-secondary'}" data-existing-detail-action="enable-esa" data-key="${escapeHtml(rule.key)}" data-domain="${escapeHtml(domain)}" data-target="${escapeHtml(domain)}" data-accel="${escapeHtml(accelDomain)}" data-manual="${manual ? '1' : '0'}" ${enabled ? 'disabled' : ''} title="${enabled ? `已开通 ${escapeHtml(accelDomain || domain)}` : manual ? '手写规则：需手动填写加速域名与回源目标' : `开通 ESA：${escapeHtml(accelDomain)} -> ${escapeHtml(domain)}`}">
+      <i data-lucide="${enabled ? 'check-circle' : 'globe'}"></i><span>${enabled ? '已开通 ESA' : manual ? '手动开通 ESA' : '开通 ESA'}</span>
     </button>
   `;
   openDrawer();

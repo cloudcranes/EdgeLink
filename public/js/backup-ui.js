@@ -4,7 +4,7 @@
 // - 可选勾选「恢复后重新同步到 Lucky/ESA」（默认不勾）。
 // 所有动态文本一律 escapeHtml，避免备份内容中的 HTML 注入。
 import { api } from './api.js';
-import { appendLog, confirmDialog, escapeHtml, promptDialog, refreshIcons, showBanner } from './ui.js';
+import { appendLog, confirmDialog, escapeHtml, promptDialog, refreshIcons, showBanner, showToast } from './ui.js';
 
 let backupBound = false;
 let pendingImport = null; // { bundle, passphrase }
@@ -316,6 +316,382 @@ async function handleImport() {
   }
 }
 
+/* ---------- F2 自动备份与远端目标 ---------- */
+
+const BACKUP_REMOTE_PASSWORD_FIELD = 'password';
+
+const BACKUP_DEFAULTS = {
+  keepCopies: 7,
+  encrypt: false,
+  remote: {
+    enabled: false,
+    type: 'webdav',
+    url: '',
+    username: '',
+    [BACKUP_REMOTE_PASSWORD_FIELD]: '',
+    bucket: '',
+    region: '',
+    endpoint: '',
+    accessKeyId: '',
+    accessKeySecret: '',
+    pathPrefix: '',
+    allowPrivateTargets: false,
+  },
+};
+
+const BACKUP_STATUS_LABELS = {
+  ok: '成功',
+  success: '成功',
+  error: '失败',
+  failed: '失败',
+  running: '运行中',
+};
+
+function $(id) {
+  return typeof document !== 'undefined' ? document.getElementById(id) : null;
+}
+
+function pickNumber(value, fallback) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const raw = value.trim();
+    if (raw === '') return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+
+function pickString(value, fallback = '') {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function setFieldValue(id, value) {
+  const node = $(id);
+  if (node) node.value = String(value ?? '');
+}
+
+function setFieldChecked(id, checked) {
+  const node = $(id);
+  if (node) node.checked = checked === true;
+}
+
+function formatBackupSize(size) {
+  if (size === undefined || size === null || size === '') return '—';
+  const bytes = Number(size);
+  if (!Number.isFinite(bytes) || bytes < 0) return String(size);
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Number((bytes / 1024).toFixed(1))} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${Number((bytes / (1024 * 1024)).toFixed(2))} MB`;
+  return `${Number((bytes / (1024 * 1024 * 1024)).toFixed(2))} GB`;
+}
+
+function formatBackupTime(value) {
+  if (value === undefined || value === null || value === '') return '—';
+  const ms = Date.parse(String(value));
+  if (!Number.isFinite(ms)) return String(value);
+  try {
+    return new Date(ms).toLocaleString('zh-CN', { hour12: false });
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
+// 自动备份文件列表：文件名/大小/时间，全部动态文本 escapeHtml；保留 ISO 时间在 datetime 属性
+export function renderBackupAutoList(backups) {
+  const items = Array.isArray(backups)
+    ? backups.filter((item) => item && typeof item === 'object')
+    : [];
+  if (items.length === 0) {
+    return '<div class="empty-state backup-auto-empty"><i data-lucide="inbox"></i><span>暂无自动备份</span></div>';
+  }
+  const rows = items
+    .map((item) => {
+      const file = escapeHtml(String(item.file ?? item.name ?? ''));
+      const size = escapeHtml(formatBackupSize(item.size));
+      const mtime = typeof item.mtime === 'string' ? item.mtime : '';
+      const timeText = escapeHtml(formatBackupTime(mtime));
+      return (
+        '<div class="backup-auto-item">' +
+        `<span class="backup-auto-file">${file}</span>` +
+        `<span class="backup-auto-size">${size}</span>` +
+        `<time class="backup-auto-time" datetime="${escapeHtml(mtime)}">${timeText}</time>` +
+        '</div>'
+      );
+    })
+    .join('');
+  return `<div class="backup-auto-items">${rows}</div>`;
+}
+
+// 最近一次自动备份运行状态：lastRunAt / lastStatus / error；错误文本 escapeHtml
+export function renderBackupAutoState(state) {
+  if (!state || typeof state !== 'object') {
+    return '<div class="backup-auto-state-empty">暂无自动备份运行记录</div>';
+  }
+  const lastRunAt = state.lastRunAt ? String(state.lastRunAt) : '';
+  const lastStatus = state.lastStatus ? String(state.lastStatus) : '';
+  const error = state.error ? String(state.error) : '';
+  if (!lastRunAt && !lastStatus && !error) {
+    return '<div class="backup-auto-state-empty">暂无自动备份运行记录</div>';
+  }
+  const rows = [];
+  if (lastRunAt) {
+    rows.push(
+      '<div class="backup-auto-state-row">' +
+        '<span class="settings-tip">最近运行：</span>' +
+        `<time datetime="${escapeHtml(lastRunAt)}">${escapeHtml(formatBackupTime(lastRunAt))}</time>` +
+        '</div>',
+    );
+  }
+  if (lastStatus) {
+    const key = lastStatus.toLowerCase();
+    const label = BACKUP_STATUS_LABELS[key] || lastStatus;
+    const tone = key === 'ok' || key === 'success' ? 'ok' : key === 'error' || key === 'failed' ? 'err' : '';
+    rows.push(
+      '<div class="backup-auto-state-row">' +
+        '<span class="settings-tip">最近状态：</span>' +
+        `<span class="backup-auto-status ${tone}">${escapeHtml(label)}</span>` +
+        '</div>',
+    );
+  }
+  if (error) {
+    rows.push(
+      '<div class="backup-auto-state-row backup-auto-error">' +
+        '<span class="settings-tip">错误：</span>' +
+        `<span>${escapeHtml(error)}</span>` +
+        '</div>',
+    );
+  }
+  return `<div class="backup-auto-state">${rows.join('')}</div>`;
+}
+
+function renderBackupAutoView(backups, state) {
+  const list = $('backup-auto-list');
+  if (list) list.innerHTML = renderBackupAutoList(backups);
+  const stateEl = $('backup-auto-state');
+  if (stateEl) stateEl.innerHTML = renderBackupAutoState(state);
+  refreshIcons();
+}
+
+export async function refreshAutoBackup() {
+  const list = $('backup-auto-list');
+  const stateEl = $('backup-auto-state');
+  try {
+    const data = await api.fetchBackupAuto();
+    renderBackupAutoView(data && data.backups, data && data.state);
+    return data;
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error);
+    if (list) {
+      list.innerHTML =
+        `<div class="empty-state backup-auto-error"><i data-lucide="circle-alert"></i><span>加载自动备份失败：${escapeHtml(message)}</span></div>`;
+    }
+    if (stateEl) stateEl.textContent = `自动备份状态加载失败：${message}`;
+    refreshIcons();
+    return null;
+  }
+}
+
+let runAutoInFlight = false;
+let remoteTestInFlight = false;
+
+function setActionResult(id, text, tone = '') {
+  const node = $(id);
+  if (!node) return;
+  node.textContent = text;
+  if (node.classList && typeof node.classList.remove === 'function') {
+    node.classList.remove('ok', 'warn', 'err');
+    if (tone && typeof node.classList.add === 'function') node.classList.add(tone);
+  }
+}
+
+export async function runAutoBackup() {
+  if (runAutoInFlight) return null;
+  runAutoInFlight = true;
+  const btn = $('backup-auto-run');
+  const originalHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i data-lucide="loader-circle"></i><span>备份中…</span>';
+  }
+  setActionResult('backup-auto-result', '正在执行自动备份…');
+  refreshIcons();
+  try {
+    const data = await api.runBackupAuto();
+    const backup = data && data.backup ? data.backup : null;
+    const backupFile =
+      typeof backup === 'string' ? backup : backup && backup.file ? String(backup.file) : '';
+    const message =
+      (data && (data.message || data.detail)) ||
+      (backupFile ? `自动备份完成：${backupFile}` : '自动备份完成');
+    setActionResult('backup-auto-result', message, 'ok');
+    showToast(message, 'ok');
+    await refreshAutoBackup();
+    return data;
+  } catch (error) {
+    const detail = error && error.message ? error.message : String(error);
+    // 502 partial：本地备份已生成并保存，仅远端上传失败，按警告提示并刷新列表/状态
+    const payload = error && error.data && typeof error.data === 'object' ? error.data : null;
+    if (payload && (payload.partial === true || payload.backup)) {
+      const backup = payload.backup;
+      const backupFile =
+        typeof backup === 'string' ? backup : backup && backup.file ? String(backup.file) : '';
+      const remoteDetail = payload.error ? String(payload.error) : detail;
+      const baseMessage = payload.message
+        ? String(payload.message)
+        : backupFile
+          ? `自动备份已保存：${backupFile}`
+          : '自动备份已保存，但远端上传失败';
+      const fileSuffix = backupFile && !baseMessage.includes(backupFile) ? `（${backupFile}）` : '';
+      const message = `${baseMessage}${fileSuffix}${remoteDetail ? `；远端错误：${remoteDetail}` : ''}`;
+      setActionResult('backup-auto-result', message, 'warn');
+      showToast(message, 'warn');
+      await refreshAutoBackup();
+      return payload;
+    }
+    const message = `立即备份失败：${detail}`;
+    setActionResult('backup-auto-result', message, 'err');
+    showToast(message, 'err');
+    return null;
+  } finally {
+    runAutoInFlight = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = originalHtml;
+      refreshIcons();
+    }
+  }
+}
+
+export async function testRemoteBackup() {
+  if (remoteTestInFlight) return null;
+  remoteTestInFlight = true;
+  const btn = $('backup-test-remote');
+  const originalHtml = btn ? btn.innerHTML : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i data-lucide="loader-circle"></i><span>测试中…</span>';
+  }
+  setActionResult('backup-remote-result', '正在测试远端连接…');
+  refreshIcons();
+  try {
+    const data = await api.testBackupRemote();
+    const message = (data && (data.message || data.detail)) || '远端连接测试成功';
+    setActionResult('backup-remote-result', message);
+    showToast(message, 'ok');
+    return data;
+  } catch (error) {
+    const detail = error && error.message ? error.message : String(error);
+    const message = `测试远端失败：${detail}`;
+    setActionResult('backup-remote-result', message);
+    showToast(message, 'err');
+    return null;
+  } finally {
+    remoteTestInFlight = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = originalHtml;
+      refreshIcons();
+    }
+  }
+}
+
+// 备份设置回填：保留份数 / 自动备份加密 / 远端目标（凭据沿用 MASK 回显约定）
+export function renderBackupSettings(config) {
+  const cfg =
+    config && config.backup && typeof config.backup === 'object' && !Array.isArray(config.backup)
+      ? config.backup
+      : {};
+  const remote =
+    cfg.remote && typeof cfg.remote === 'object' && !Array.isArray(cfg.remote) ? cfg.remote : {};
+  setFieldValue('backup-keep-copies', pickNumber(cfg.keepCopies, BACKUP_DEFAULTS.keepCopies));
+  setFieldChecked('backup-auto-encrypt', cfg.encrypt === true);
+  setFieldChecked('backup-remote-enabled', remote.enabled === true);
+  const rawType = typeof remote.type === 'string' ? remote.type.trim().toLowerCase() : '';
+  setFieldValue('backup-remote-type', rawType === 's3' ? 's3' : 'webdav');
+  setFieldValue('backup-remote-url', pickString(remote.url));
+  setFieldValue('backup-remote-username', pickString(remote.username));
+  setFieldValue(
+    `backup-remote-${BACKUP_REMOTE_PASSWORD_FIELD}`,
+    pickString(remote[BACKUP_REMOTE_PASSWORD_FIELD]),
+  );
+  setFieldValue('backup-remote-bucket', pickString(remote.bucket));
+  setFieldValue('backup-remote-region', pickString(remote.region));
+  setFieldValue('backup-remote-endpoint', pickString(remote.endpoint));
+  setFieldValue('backup-remote-access-key-id', pickString(remote.accessKeyId));
+  setFieldValue('backup-remote-access-key-secret', pickString(remote.accessKeySecret));
+  setFieldValue('backup-remote-path-prefix', pickString(remote.pathPrefix));
+  setFieldChecked('backup-remote-allow-private', remote.allowPrivateTargets === true);
+}
+
+// 收集备份设置；元素缺失/空值回退到已加载配置（existing）与默认值，MASK 原样回传
+export function gatherBackupConfig(existing) {
+  const src =
+    existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
+  const srcRemote =
+    src.remote && typeof src.remote === 'object' && !Array.isArray(src.remote) ? src.remote : {};
+  const readString = (id, fallback) => {
+    const node = $(id);
+    if (!node) return fallback;
+    return String(node.value ?? '').trim();
+  };
+  const readRawString = (id, fallback) => {
+    const node = $(id);
+    if (!node) return fallback;
+    return String(node.value ?? '');
+  };
+  const readNumber = (id, fallback) => {
+    const node = $(id);
+    if (!node) return fallback;
+    return pickNumber(node.value, fallback);
+  };
+  const readBool = (id, fallback) => {
+    const node = $(id);
+    if (!node) return fallback === true;
+    return node.checked === true;
+  };
+
+  const keepCopies = readNumber(
+    'backup-keep-copies',
+    pickNumber(src.keepCopies, BACKUP_DEFAULTS.keepCopies),
+  );
+  const encrypt = readBool('backup-auto-encrypt', src.encrypt === true);
+
+  const rawType = readString('backup-remote-type', '').toLowerCase();
+  const existingType = typeof srcRemote.type === 'string' ? srcRemote.type.trim().toLowerCase() : '';
+  const remoteType =
+    rawType === 's3' || rawType === 'webdav'
+      ? rawType
+      : existingType === 's3'
+        ? 's3'
+        : 'webdav';
+
+  const remote = {
+    enabled: readBool('backup-remote-enabled', srcRemote.enabled === true),
+    type: remoteType,
+    url: readString('backup-remote-url', pickString(srcRemote.url)),
+    username: readString('backup-remote-username', pickString(srcRemote.username)),
+    [BACKUP_REMOTE_PASSWORD_FIELD]: readRawString(
+      `backup-remote-${BACKUP_REMOTE_PASSWORD_FIELD}`,
+      pickString(srcRemote[BACKUP_REMOTE_PASSWORD_FIELD]),
+    ),
+    bucket: readString('backup-remote-bucket', pickString(srcRemote.bucket)),
+    region: readString('backup-remote-region', pickString(srcRemote.region)),
+    endpoint: readString('backup-remote-endpoint', pickString(srcRemote.endpoint)),
+    accessKeyId: readString('backup-remote-access-key-id', pickString(srcRemote.accessKeyId)),
+    accessKeySecret: readRawString(
+      'backup-remote-access-key-secret',
+      pickString(srcRemote.accessKeySecret),
+    ),
+    pathPrefix: readString('backup-remote-path-prefix', pickString(srcRemote.pathPrefix)),
+    allowPrivateTargets: readBool(
+      'backup-remote-allow-private',
+      srcRemote.allowPrivateTargets === true,
+    ),
+  };
+  return { keepCopies, encrypt, remote };
+}
+
 export function initBackupUI() {
   if (backupBound) return;
   backupBound = true;
@@ -343,4 +719,10 @@ export function initBackupUI() {
       clearPendingImport();
     });
   }
+  const autoRunBtn = document.getElementById('backup-auto-run');
+  if (autoRunBtn) autoRunBtn.addEventListener('click', () => runAutoBackup());
+  const testRemoteBtn = document.getElementById('backup-test-remote');
+  if (testRemoteBtn) testRemoteBtn.addEventListener('click', () => testRemoteBackup());
+  const autoRefreshBtn = document.getElementById('backup-auto-refresh');
+  if (autoRefreshBtn) autoRefreshBtn.addEventListener('click', () => refreshAutoBackup());
 }

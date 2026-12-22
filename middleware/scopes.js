@@ -1,10 +1,12 @@
 // 分权 API Token 作用域表：按「方法 + 路径模式」集中声明每条路由所需最低作用域，默认拒绝。
-// 层级：admin ⊇ ops ⊇ read；未登记路由一律要求 admin。
+// 层级：admin ⊇ ops ⊇ read；metrics 为独立只读指标作用域（仅可访问指标路由，read/ops/admin 兼容访问）。
+// 未登记路由一律要求 admin。
 // 说明：apiAuth 挂在 app.use('/api', ...)，真实 Express 下 req.path 已去掉 /api 前缀，
 // 匹配前需用 (req.baseUrl || '') + req.path 还原完整路径；fake req 无 baseUrl 且 path 带 /api 时直接使用。
-// 不依赖其他模块，可被 auth.js / 路由二次校验直接 require。
+// 不依赖其他路由模块，可被 auth.js / 路由二次校验直接 require；仅复用 lib/normalize 的 normalizeApp。
 
-const SCOPES = ['read', 'ops', 'admin'];
+const { normalizeApp } = require('../lib/normalize');
+const SCOPES = ['read', 'ops', 'admin', 'metrics'];
 
 // 配置 API 真实字面路径（与 routes/config.js、routes/status.js 保持一致）
 const CONFIG_API = '/api/config';
@@ -22,6 +24,7 @@ const ROUTE_SCOPES = {
   'GET /api/history': 'read',
   'GET /api/history/export': 'read',
   'GET /api/alerts': 'read',
+  'GET /api/alerts/settings': 'read',
   'GET /api/certs/status': 'read',
   'GET /api/lucky/rules': 'read',
   'GET /api/lucky/groups': 'read',
@@ -32,7 +35,9 @@ const ROUTE_SCOPES = {
   'GET /api/esa/certificates': 'read',
   'GET /api/app/precheck': 'read',
   'GET /api/audit': 'read',
+  'GET /api/audit/failures': 'read',
   'GET /api/snapshots': 'read',
+  'GET /api/snapshots/:file/diff': 'read',
   'GET /api/logs': 'read',
   'GET /api/logs/stream': 'read',
   'GET /api/apps/status': 'read',
@@ -45,20 +50,25 @@ const ROUTE_SCOPES = {
   'GET /api/apps/:id/history': 'read',
   'GET /api/lucky/ddns/tasks': 'read',
   'GET /api/scheduler/state': 'read',
+  'GET /api/backup/auto': 'read',
   'GET /api/precheck/ports': 'read',
-  'GET /api/metrics': 'read',
-  'GET /api/metrics/prometheus': 'read',
+  'GET /api/notify/history': 'read',
+  'GET /api/metrics': 'metrics',
+  'GET /api/metrics/prometheus': 'metrics',
 
   // ---- ops（运维写） ----
   'POST /api/deploy/plan': 'ops',
+  'POST /api/deploy/rollback': 'ops',
   'POST /api/deploy': 'ops',
   'PATCH /api/apps/:id': 'ops',
   'POST /api/apps/status/recheck': 'ops',
   'POST /api/apps/batch-patch': 'ops',
   'POST /api/apps/templates': 'ops',
+  'PUT /api/apps/templates/:id': 'ops',
   'DELETE /api/apps/templates/:id': 'ops',
   'POST /api/apps/import': 'ops',
   'POST /api/audit/fix': 'ops',
+  'POST /api/audit/test': 'ops',
   'POST /api/diagnostics/esa-cname/fix': 'ops',
   'PATCH /api/esa/record/:recordId': 'ops',
   'POST /api/esa/enable-domain': 'ops',
@@ -72,7 +82,11 @@ const ROUTE_SCOPES = {
   'POST /api/notify/test': 'ops',
   'POST /api/certs/refresh': 'ops',
   'POST /api/alerts/:id/ack': 'ops',
+  'POST /api/alerts/ack-all': 'ops',
+  'PUT /api/alerts/settings': 'ops',
   'PATCH /api/scheduler/config': 'ops',
+  'POST /api/backup/auto/run': 'ops',
+  'POST /api/backup/auto/test-remote': 'ops',
   'PATCH /api/panel/theme': 'ops',
   [`POST ${CONFIG_API}`]: 'ops',
 
@@ -147,13 +161,21 @@ function resolveRequiredScope(method, reqPath) {
   return 'admin';
 }
 
-// 作用域层级：admin ⊇ ops ⊇ read
+// 作用域层级：admin ⊇ ops ⊇ read；metrics 为独立作用域：
+// - 要求 metrics：持有 metrics 或任一 hierarchical 作用域（read/ops/admin）均可访问；
+// - 要求 read/ops/admin：仅由 hierarchical 作用域按层级满足，metrics-only 令牌不可满足。
 function hasScope(grantedScopes, requiredScope) {
-  const list = Array.isArray(grantedScopes) ? grantedScopes : [];
-  const rank = (scope) => SCOPES.indexOf(scope);
-  const required = rank(requiredScope);
+  const list = Array.isArray(grantedScopes) ? grantedScopes.filter((s) => typeof s === 'string') : [];
+  if (requiredScope === 'metrics') {
+    return list.some((scope) => scope === 'metrics' || scope === 'read' || scope === 'ops' || scope === 'admin');
+  }
+  const hierarchical = ['read', 'ops', 'admin'];
+  const required = hierarchical.indexOf(requiredScope);
   if (required < 0) return false;
-  return list.some((scope) => rank(scope) >= required);
+  return list.some((scope) => {
+    const rank = hierarchical.indexOf(scope);
+    return rank >= 0 && rank >= required;
+  });
 }
 
 // 当前请求的鉴权上下文是否满足某作用域（无 req.auth 时视为未鉴权，返回 false）
@@ -161,6 +183,117 @@ function requestHasScope(req, requiredScope) {
   const auth = req && req.auth;
   if (!auth) return false;
   return hasScope(auth.scopes, requiredScope);
+}
+
+// 是否为「按应用限制范围」的 API Token：仅当鉴权来源是 Token 且 appIds 为非空数组时生效。
+// 面板口令、无鉴权上下文与旧令牌（appIds 为空/缺失）均不限制，保持向后兼容。
+function isTokenAppRestricted(req) {
+  const auth = req && req.auth;
+  if (!auth) return false;
+  // 面板口令/旧口令不按应用限制；Token（含测试中未写 via 的鉴权上下文）按 appIds 非空判定
+  if (auth.via === 'panel') return false;
+  if (auth.via !== undefined && auth.via !== 'token') return false;
+  return Array.isArray(auth.appIds) && auth.appIds.length > 0;
+}
+
+// 当前请求是否有权访问指定应用：非受限令牌一律放行；受限令牌要求 appId 命中授权列表（空目标拒绝）
+function tokenAllowsApp(req, appId) {
+  if (!isTokenAppRestricted(req)) return true;
+  const auth = req && req.auth;
+  const granted = auth.appIds
+    .filter((id) => typeof id === 'string')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  const target = appId == null ? '' : String(appId).trim();
+  if (!target) return false;
+  return granted.includes(target);
+}
+
+function tokenAppForbiddenError(appId) {
+  const target = appId == null ? '' : String(appId).trim();
+  const error = new Error(
+    target
+      ? `权限不足：该 API Token 未授权访问应用 ${target}`
+      : '权限不足：该 API Token 未授权访问该应用',
+  );
+  error.status = 403;
+  return error;
+}
+
+// 写路由二次校验：受限令牌访问未授权应用时抛 403 中文错误（由 asyncHandler/errorMiddleware 输出）
+function assertTokenAppAccess(req, appId) {
+  if (!tokenAllowsApp(req, appId)) {
+    throw tokenAppForbiddenError(appId);
+  }
+}
+
+// 受限 API Token 应用范围校验：按 id 比较规整后的 currentApps 与 nextApps，
+// 授权列表之外的应用被新增、删除或任何字段变化即 403（与令牌 scopes 无关，admin 受限令牌同样受限）。
+// 无鉴权上下文或非受限令牌直接放行，保持旧调用与旧测试兼容；重复 id 逐条比较（多重集语义）。
+function assertTokenAppsAllowed(req, currentApps, nextApps) {
+  if (!isTokenAppRestricted(req)) return;
+  const auth = req && req.auth;
+  const granted = new Set(
+    (Array.isArray(auth && auth.appIds) ? auth.appIds : [])
+      .filter((id) => typeof id === 'string')
+      .map((id) => id.trim())
+      .filter(Boolean),
+  );
+  const normalizeEntries = (list) =>
+    (Array.isArray(list) ? list : [])
+      .filter((app) => app && typeof app === 'object')
+      .map((app) => {
+        try {
+          return normalizeApp(app);
+        } catch {
+          return app;
+        }
+      });
+  const canonicalize = (value) => {
+    if (Array.isArray(value)) return value.map(canonicalize);
+    if (value && typeof value === 'object') {
+      const out = {};
+      for (const key of Object.keys(value).sort()) out[key] = canonicalize(value[key]);
+      return out;
+    }
+    return value;
+  };
+  const signature = (app) => JSON.stringify(canonicalize(app));
+  const groupById = (entries) => {
+    const map = new Map();
+    for (const app of entries) {
+      const id = app && app.id != null ? String(app.id) : '';
+      if (!map.has(id)) map.set(id, []);
+      map.get(id).push(app);
+    }
+    return map;
+  };
+  const curById = groupById(normalizeEntries(currentApps));
+  const nextById = groupById(normalizeEntries(nextApps));
+  const violations = [];
+  for (const id of new Set([...curById.keys(), ...nextById.keys()])) {
+    if (id && granted.has(id)) continue;
+    const curEntries = curById.get(id) || [];
+    const nextEntries = nextById.get(id) || [];
+    if (curEntries.length === 0) {
+      violations.push(`新增 ${id || '(无 ID)'}`);
+    } else if (nextEntries.length === 0) {
+      violations.push(`删除 ${id || '(无 ID)'}`);
+    } else {
+      const curSigs = curEntries.map(signature).sort();
+      const nextSigs = nextEntries.map(signature).sort();
+      if (curSigs.length !== nextSigs.length || curSigs.some((sig, idx) => sig !== nextSigs[idx])) {
+        violations.push(`修改 ${id || '(无 ID)'}`);
+      }
+    }
+  }
+  if (violations.length === 0) return;
+  const scopeText = [...granted].join('、') || '(无)';
+  const error = new Error(
+    `权限不足：受限 API Token 仅授权应用范围 ${scopeText}，不得新增、删除或修改未授权应用（${violations.join('、')}）`,
+  );
+  error.status = 403;
+  throw error;
 }
 
 // 路由内条件 admin 二次校验用：无鉴权上下文（未启用口令/旧测试）时放行，否则按作用域判定
@@ -181,6 +314,11 @@ module.exports = {
   resolveRequiredScope,
   hasScope,
   requestHasScope,
+  isTokenAppRestricted,
+  tokenAllowsApp,
+  assertTokenAppAccess,
+  assertTokenAppsAllowed,
+  tokenAppForbiddenError,
   authHasScope,
   sendForbidden,
   getFullPath,

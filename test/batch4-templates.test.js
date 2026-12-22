@@ -448,7 +448,7 @@ test('normalizeTemplate：白名单、trim、布尔严格化、默认值、id �
   assert.equal(tpl.secret, undefined, '白名单外字段应丢弃');
   assert.deepEqual(
     Object.keys(tpl).sort(),
-    ['group', 'id', 'luckyEnabled', 'name', 'pathPrefix', 'targetHint', 'webAuth', 'esaEnabled'].sort(),
+    ['group', 'id', 'luckyEnabled', 'name', 'pathPrefix', 'targetHint', 'webAuth', 'esaEnabled', 'customDomain'].sort(),
   );
 
   const defaults = normalizeTemplate({ name: 'minimal' });
@@ -961,6 +961,16 @@ test('POST /api/apps/import deploy:true：调用 deployFn 走 mock Lucky/ESA 并
     T_CNAME: { TaskKey: 'T_CNAME', Records: [] },
     T_AAAA: { TaskKey: 'T_AAAA', Records: [] },
   };
+  state.esaCerts = [
+    {
+      id: 'cert-gamma',
+      name: 'wildcard-cdn',
+      commonName: '*.cdn.alanmaster.top',
+      sans: ['*.cdn.alanmaster.top'],
+      notAfter: new Date(Date.now() + 60 * 86400000).toISOString(),
+      status: 'issued',
+    },
+  ];
 
   const r = await http('/api/apps/import', {
     method: 'POST',

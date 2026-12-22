@@ -319,7 +319,14 @@ afterEach(() => {
 test('config：默认 certs/alerts 与合并数值兜底、范围收敛、布尔化和 criticalDays<=warnDays', () => {
   const def = configMod.defaultConfig();
   assert.deepEqual(def.certs, { warnDays: 30, criticalDays: 7 });
-  assert.deepEqual(def.alerts, { enabled: true, failThreshold: 2 });
+  assert.deepEqual(def.alerts, {
+    enabled: true,
+    failThreshold: 2,
+    maintenanceWindows: [],
+    renotifyMin: 0,
+    maxReminders: 3,
+    escalateAfterMin: 0,
+  });
 
   const merged = configMod.mergeConfig(def, {
     certs: { warnDays: '15', criticalDays: 20 },
@@ -838,7 +845,14 @@ test('HTTP：GET /api/config 返回 certs/alerts 默认值，保存后规范化'
   const r = await http(CONFIG_API);
   assert.equal(r.status, 200);
   assert.deepEqual(r.data.config.certs, { warnDays: 30, criticalDays: 7 });
-  assert.deepEqual(r.data.config.alerts, { enabled: true, failThreshold: 2 });
+  assert.deepEqual(r.data.config.alerts, {
+    enabled: true,
+    failThreshold: 2,
+    maintenanceWindows: [],
+    renotifyMin: 0,
+    maxReminders: 3,
+    escalateAfterMin: 0,
+  });
 
   const save = await http(CONFIG_API, {
     method: 'POST',

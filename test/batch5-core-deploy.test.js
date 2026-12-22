@@ -436,6 +436,14 @@ test('[9] enableEsaDomain 已存在记录回源不一致时更新并返回 updat
     mkApp('app-git', 'site2', { name: 'Git App', customDomain: 'git.alanmaster.top', luckyEnabled: false }),
   ];
   writeCfg(cfg);
+  state.esaCerts = [
+    {
+      id: 'cert-esa',
+      commonName: 'git.alanmaster.top',
+      sans: ['git.alanmaster.top'],
+      notAfter: new Date(Date.now() + 90 * 86400000).toISOString(),
+    },
+  ];
   state.esaRecords = [esaRecordRaw('git.alanmaster.top', 'site.nas.alanmaster.top', 'git.alanmaster.top.a1.inittt.com')];
   state.tasks = [
     { TaskKey: 'T_CNAME', DNS: { Name: 'alidns' }, Records: [] },
@@ -902,7 +910,8 @@ test('[18] PATCH preview 清理预告与真实执行共用判定（prefix / 域�
   assert.ok(ddnsLog);
   assert.match(String(ddnsLog.detail), /site\.nas \(AAAA\)/);
 
-  // 2) 域外 customDomain 改域名：删除旧 ESA + 旧 prefix AAAA，不删 CNAME
+  // 2) 域外 customDomain 改域名（esaEnabled:false）：删除旧 ESA，不删 CNAME；未启用 ESA 且
+  //    prefix 未变（新旧派生目标同为 site.nas）不预删 prefix AAAA
   cfg = baseConfig();
   cfg.apps = [
     mkApp('app-out', 'site', {
@@ -921,8 +930,8 @@ test('[18] PATCH preview 清理预告与真实执行共用判定（prefix / 域�
   assert.equal(r.status, 200);
   assert.equal(r.data.plan.willDeleteOldCdn, true);
   assert.equal(r.data.plan.willDeleteOldDdnsCname, false);
-  assert.equal(r.data.plan.willDeleteOldDdnsAaaa, true);
-  assert.deepEqual(r.data.plan.willDeleteOldDdnsTargets, [{ sub: 'site.nas', type: 'AAAA' }]);
+  assert.equal(r.data.plan.willDeleteOldDdnsAaaa, false);
+  assert.deepEqual(r.data.plan.willDeleteOldDdnsTargets, []);
 
   // 3) migrate=1：不预告清理
   cfg = baseConfig();

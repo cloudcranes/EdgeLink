@@ -1,9 +1,15 @@
 // 数据卷整体备份 / 恢复路由：
 // - GET  /api/backup/export?encrypt=1（可选 X-Backup-Passphrase）导出 bundle / 加密信封；
-// - POST /api/backup/import（dryRun 预演 / confirm 落盘 / 可选 redeploy 重新同步 Lucky+ESA）。
-// 全部 admin 作用域；路由以子 Router 挂载，不改变 server.js 既有顶层路由计数。
+// - POST /api/backup/import（dryRun 预演 / confirm 落盘 / 可选 redeploy 重新同步 Lucky+ESA）；
+// - GET  /api/backup/auto（read）：自动备份列表 + 调度/最近执行状态；
+// - POST /api/backup/auto/run（ops）：立即执行一次自动备份（单飞加锁，失败不静默）；
+// - POST /api/backup/auto/test-remote（ops）：按当前配置做远端连通性探测（不写备份数据）。
+// 导出/导入/立即执行/远端探测均为 admin 或 ops 作用域；路由以子 Router 挂载，不改变 server.js 既有顶层路由计数。
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const {
+  BACKUP_DIR,
   PASSPHRASE_HEADER,
   badRequest,
   timestampCompact,
@@ -14,14 +20,165 @@ const {
   summarizeBundle,
   restoreBundle,
 } = require('../lib/backup');
-const { sanitizeConfig } = require('../lib/config');
+const backupRemote = require('../lib/backup-remote');
+const scheduler = require('../lib/scheduler');
+const { readConfig, sanitizeConfig } = require('../lib/config');
 const { appendOperation, actorOf } = require('../lib/oplog');
 const { deployBatch, planDeploy } = require('../lib/deploy');
 const { pushServerLog } = require('../lib/logs');
 const { asyncHandler } = require('../utils/http');
+const { isTokenAppRestricted } = require('../middleware/scopes');
+
+function forbidden(message) {
+  const error = new Error(message);
+  error.status = 403;
+  return error;
+}
+
+function listAutoBackups() {
+  let names;
+  try {
+    names = fs.readdirSync(BACKUP_DIR);
+  } catch {
+    return [];
+  }
+  const items = [];
+  for (const name of names) {
+    if (!/^auto-.*\.json$/.test(name)) continue;
+    const file = path.join(BACKUP_DIR, name);
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile()) continue;
+      items.push({ file: name, size: stat.size, mtime: stat.mtime.toISOString(), mtimeMs: stat.mtimeMs });
+    } catch {
+      // 文件可能刚被清理/替换，跳过即可
+    }
+  }
+  items.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    if (a.file === b.file) return 0;
+    return a.file < b.file ? 1 : -1;
+  });
+  return items.map(({ file, size, mtime }) => ({ file, size, mtime }));
+}
+
+// 自动备份对外状态：扁平字段供前端直接读取（lastRunAt/lastStatus/error 等），并附带完整 scheduler 状态
+function autoBackupState() {
+  const full = scheduler.getState();
+  const task = (full.tasks && full.tasks.backup) || {};
+  return {
+    running: full.running,
+    enabled: full.enabled,
+    disabled: full.disabled,
+    disabledReason: full.disabledReason,
+    intervalSec: task.intervalSec,
+    lastRunAt: task.lastRunAt || '',
+    lastStatus: task.lastStatus || '',
+    lastError: task.lastError || '',
+    error: task.error || task.lastError || '',
+    lastSummary: task.lastSummary || '',
+    lastFile: task.lastFile || '',
+    lastUploaded: task.lastUploaded === true,
+    lastRemoteError: task.lastRemoteError || '',
+    lastEncrypted: task.lastEncrypted === true,
+    tasks: full.tasks,
+  };
+}
 
 function register(app) {
   const router = express.Router();
+
+  // 自动备份列表 + 状态：仅返回 auto-*.json，mtime 降序
+  router.get('/api/backup/auto', (req, res) => {
+    res.json({ ok: true, backups: listAutoBackups(), state: autoBackupState() });
+  });
+
+  // 立即执行自动备份：与定时任务共用 scheduler 单飞锁；并发重入返回 409
+  router.post(
+    '/api/backup/auto/run',
+    asyncHandler(async (req, res) => {
+      let result;
+      try {
+        result = await scheduler.runOnce('backup');
+      } catch (error) {
+        const message = (error && error.message) || String(error);
+        const status =
+          error && Number.isInteger(error.status) && error.status >= 400 && error.status < 600
+            ? error.status
+            : 500;
+        res.status(status).json({
+          ok: false,
+          error: message,
+          state: autoBackupState(),
+        });
+        return;
+      }
+      if (result && result.skipped) {
+        res.status(409).json({
+          ok: false,
+          skipped: true,
+          error: '自动备份正在执行中，请稍后重试',
+          state: autoBackupState(),
+        });
+        return;
+      }
+      const state = autoBackupState();
+      if (result && result.failed === true) {
+        // 本地文件已保存但远端上传失败：旧自动备份未清理，任务状态 partial
+        res.status(502).json({
+          ok: false,
+          partial: true,
+          error: result.error || '远端上传失败',
+          uploaded: false,
+          backup: {
+            file: result.file || '',
+            size: result.size || 0,
+            mtime: result.mtime || '',
+            encrypted: result.encrypted === true,
+          },
+          message: result.summary || '自动备份已保存，但远端上传失败',
+          state,
+        });
+        return;
+      }
+      const message = (result && result.summary) || '自动备份完成';
+      res.json({
+        ok: true,
+        message,
+        uploaded: !!(result && result.uploaded),
+        backup: {
+          file: (result && result.file) || '',
+          size: (result && result.size) || 0,
+          mtime: (result && result.mtime) || '',
+          encrypted: !!(result && result.encrypted),
+        },
+        state,
+      });
+    }),
+  );
+
+  // 远端连通性探测：只发 OPTIONS（WebDAV）或签名 HEAD（S3），不写入任何备份数据
+  router.post(
+    '/api/backup/auto/test-remote',
+    asyncHandler(async (req, res) => {
+      let remote;
+      try {
+        const cfg = readConfig();
+        remote = cfg && cfg.backup && typeof cfg.backup === 'object' ? cfg.backup.remote : null;
+        const result = await backupRemote.testRemote(remote, {
+          allowPrivate: !!(remote && remote.allowPrivateTargets === true),
+        });
+        res.json({ ok: true, ...result, message: result.message || '远端连接测试成功' });
+      } catch (error) {
+        const message = (error && error.message) || String(error);
+        const status =
+          error && Number.isInteger(error.status) && error.status >= 400 && error.status < 600
+            ? error.status
+            : 502;
+        res.status(status).json({ ok: false, error: message });
+      }
+    }),
+  );
 
   // 导出：返回 application/json 附件；encrypt=1 时必须带 X-Backup-Passphrase。
   router.get(
@@ -70,6 +227,11 @@ function register(app) {
   router.post(
     '/api/backup/import',
     asyncHandler(async (req, res) => {
+      // VA-3：受限 API Token 禁止整包备份导入/恢复（与快照整包恢复、模板导入一致），
+      // 须先于解析/校验/恢复前备份与写盘；面板口令与非受限令牌不受影响。
+      if (isTokenAppRestricted(req)) {
+        throw forbidden('权限不足：受限 API Token 不得导入备份（整包恢复不在应用授权范围内）');
+      }
       const startedAt = Date.now();
       const actor = actorOf(req);
       const body = req.body && typeof req.body === 'object' ? req.body : {};

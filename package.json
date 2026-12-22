@@ -5,7 +5,7 @@
   "description": "One-click local Lucky reverse proxy + Alibaba Cloud ESA origin configuration panel",
   "main": "server.js",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node server.js",
@@ -14,8 +14,6 @@
   "dependencies": {
     "@alicloud/alidns20150109": "^4.6.1",
     "@alicloud/esa20240910": "^3.14.1",
-    "express": "^5.1.0",
-    "lucide": "^1.45.0",
-    "qrcode": "^1.5.4"
+    "express": "^5.1.0"
   }
 }

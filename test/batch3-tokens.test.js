@@ -371,7 +371,7 @@ test('config：mergeConfig 按白名单规整 tokens（丢弃未知字段/过滤
   for (const item of merged.panel.tokens) {
     assert.deepEqual(
       Object.keys(item).sort(),
-      ['createdAt', 'expiresAt', 'hash', 'id', 'label', 'prefix', 'revokedAt', 'salt', 'scopes'].sort(),
+      ['appIds', 'createdAt', 'expiresAt', 'hash', 'id', 'label', 'prefix', 'rateLimitPerMin', 'revokedAt', 'salt', 'scopes'].sort(),
     );
   }
 });
@@ -766,7 +766,7 @@ test('鉴权：过期时间无法解析时视为永不过期；缺失 hash/salt 
   }
 });
 
-test('鉴权：未命中沿用失败限速（10 次后 429 + Retry-After）；命中成功清除该 IP 失败记录', async () => {
+test('鉴权：未命中沿用失败限速（10 次后 429 + Retry-After）；正确凭据仍放行并清除该 IP 失败记录', async () => {
   const cfg = baseConfig();
   cfg.panel.token = 'panel-token-1234567890';
   cfg.panel.tokens = [makeTokenRecord('read-token-0001', { id: 'r1', scopes: ['read'] })];
@@ -776,10 +776,16 @@ test('鉴权：未命中沿用失败限速（10 次后 429 + Retry-After）；�
     const r = await http('/api/summary', { headers: { [X_HEADER]: 'wrong-token-xyz' } });
     assert.equal(r.status, 401, `第 ${i + 1} 次失败应 401`);
   }
-  const blocked = await http('/api/summary', { headers: { [X_HEADER]: 'read-token-0001' } });
-  assert.equal(blocked.status, 429, '达到失败上限后即使口令正确也应 429');
+  const blocked = await http('/api/summary', { headers: { [X_HEADER]: 'wrong-token-xyz' } });
+  assert.equal(blocked.status, 429, '达到失败上限后继续错误凭据应 429');
   assert.match(blocked.headers.get('retry-after') || '', /^[1-9]\d*$/);
   assert.equal(blocked.data.ok, false);
+
+  // A5：限速只作用于无效凭据；正确 Token 先校验后限速，仍放行并清除该 IP 失败记录
+  const okAfterLimit = await http('/api/summary', { headers: { [X_HEADER]: 'read-token-0001' } });
+  assert.equal(okAfterLimit.status, 200);
+  const wrongAfterSuccess = await http('/api/summary', { headers: { [X_HEADER]: 'wrong-token-xyz' } });
+  assert.equal(wrongAfterSuccess.status, 401, '成功认证应清除该 IP 的失败记录');
 
   _resetAuthRateLimit();
   const ok = await http('/api/summary', { headers: { [X_HEADER]: 'read-token-0001' } });
@@ -811,8 +817,10 @@ test('鉴权：token 命中后 lastUsedAt 写入 token-usage.json（60 秒内不
   assert.equal(first.status, 200);
   assert.ok(fs.existsSync(USAGE_FILE), '应创建 token-usage.json');
   const usage1 = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8'));
-  assert.equal(typeof usage1[id], 'string');
-  assert.ok(Number.isFinite(Date.parse(usage1[id])));
+  assert.equal(typeof usage1[id], 'object');
+  assert.ok(Number.isFinite(Date.parse(usage1[id].lastUsedAt)));
+  assert.equal(usage1[id].count, 1);
+  assert.equal(usage1[id].lastPath, '/api/summary');
 
   // 60 秒内再次命中：不重写（用哨兵值验证文件未被覆盖）
   fs.writeFileSync(USAGE_FILE, JSON.stringify({ [id]: '2000-01-01T00:00:00.000Z' }), 'utf8');
@@ -832,7 +840,9 @@ test('鉴权：token 命中后 lastUsedAt 写入 token-usage.json（60 秒内不
   }
   const usage3 = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8'));
   assert.notEqual(usage3[id], '2000-01-01T00:00:00.000Z', '超过 60 秒后应重写 token-usage.json');
-  assert.ok(Number.isFinite(Date.parse(usage3[id])));
+  assert.equal(typeof usage3[id], 'object');
+  assert.ok(Number.isFinite(Date.parse(usage3[id].lastUsedAt)));
+  assert.equal(usage3[id].count, 3);
 
   // 原子写：临时文件已 rename 清理，目录中无残留 tmp
   const leftovers = fs.readdirSync(tmpDir).filter((n) => n.includes('token-usage') && n !== 'token-usage.json');
@@ -845,7 +855,8 @@ test('鉴权：token 命中后 lastUsedAt 写入 token-usage.json（60 秒内不
   assert.equal(fourth.status, 200);
   const usage4 = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8'));
   assert.equal(usage4.other, '2026-01-01T00:00:00.000Z', '不应覆盖其它 token 的用量记录');
-  assert.ok(Number.isFinite(Date.parse(usage4[id])));
+  assert.equal(typeof usage4[id], 'object');
+  assert.ok(Number.isFinite(Date.parse(usage4[id].lastUsedAt)));
 });
 
 test('鉴权：token-usage.json 写入失败只告警不阻断请求', async () => {
@@ -934,6 +945,7 @@ const EXPECTED_SCOPES = {
   'GET /api/app/precheck': 'read',
   'GET /api/audit': 'read',
   'GET /api/snapshots': 'read',
+  'GET /api/snapshots/:file/diff': 'read',
   'GET /api/logs': 'read',
   'GET /api/logs/stream': 'read',
   'GET /api/apps/status': 'read',
@@ -945,6 +957,7 @@ const EXPECTED_SCOPES = {
   'GET /api/precheck/ports': 'read',
   // ops
   'POST /api/deploy/plan': 'ops',
+  'POST /api/deploy/rollback': 'ops',
   'POST /api/deploy': 'ops',
   'PATCH /api/apps/:id': 'ops',
   'POST /api/apps/status/recheck': 'ops',
@@ -977,10 +990,10 @@ const EXPECTED_SCOPES = {
   'POST /api/lucky/ddns/cleanup-residue': 'admin',
 };
 
-test('作用域表：覆盖 server.app.router.stack 全部已注册路由（58 条），与规格逐条一致', () => {
+test('作用域表：覆盖 server.app.router.stack 全部已注册路由（60 条，含 F6 部署回滚），与规格逐条一致', () => {
   const routes = listRoutes();
   const keys = routes.map((r) => `${r.method} ${r.path}`);
-  assert.equal(keys.length, 58, `已注册路由应为 58 条，实际 ${keys.length}：${keys.join(' | ')}`);
+  assert.equal(keys.length, 60, `已注册路由应为 60 条，实际 ${keys.length}：${keys.join(' | ')}`);
   assert.equal(new Set(keys).size, keys.length, '不应有重复路由');
   for (const key of keys) {
     assert.ok(
